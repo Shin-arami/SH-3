@@ -64,7 +64,7 @@ Required design properties:
 
 - Use HMAC-SHA-256 as the initial algorithm. Use Python's standard-library `hmac` and `hashlib` for the software implementation unless a separately justified HSM/KMS-backed HMAC operation is selected. Do not introduce asymmetric signatures without a documented requirement.
 - The minimum key strength is 256 bits of cryptographically random key material. Key IDs are public identifiers, not secrets. Key generation, storage, backup, and access policy belong to the external provider/deployment boundary.
-- Prefer a provider interface that exposes `active_key_id(purpose)`, `sign(key_id, message)`, and `verify(key_id, message, tag)` operations. Keep software/local test providers replaceable by a secret-manager, HSM, or KMS adapter. Provider errors must fail closed; do not fall back to an unkeyed digest.
+- Prefer a provider interface such as `sign_active(purpose, message) -> (key_id, tag)` and `verify(key_id, purpose, message, tag) -> bool`. Signing must always use the provider-designated active key; historical key IDs are verification-only unless a separately approved rotation procedure explicitly promotes one. Keep software/local test providers replaceable by a secret-manager, HSM, or KMS adapter. Provider errors must fail closed; do not fall back to an unkeyed digest.
 - The provider must authorize signing only for the SH-3 workload identity and approved integrity purpose. A DB writer must not be able to call a general-purpose signing endpoint with arbitrary bytes.
 - The authenticated envelope must identify the algorithm, authentication-format version, canonicalization version, key ID, and tag. These fields are metadata only; key material must never be persisted.
 - The signed message must use an unambiguous, length-delimited or canonical-envelope encoding. Include a fixed SH-3 persistent-replay domain prefix, record kind, format/canonicalization versions, stable record identity, tenant identity when applicable, cycle identity, parent identity, operation kind, and all semantic fields whose alteration must be detected. Include the key ID in the authenticated envelope/message to prevent metadata substitution.
@@ -80,7 +80,7 @@ Required design properties:
 - Missing provider, unknown key ID, malformed tag, or verification failure must fail closed in authenticated mode.
 - Keep key provisioning, rotation, revocation, backup/restore access, and emergency recovery outside the database trust boundary.
 
-This option adds security and operational complexity and must not be implemented until the deployment's key custody and restore requirements are concrete.
+Implementation remains gated on concrete deployment key custody, workload authorization, and restore requirements. Selecting Option B does not itself authorize key provisioning, key rotation, schema migration, or production changes.
 
 ## 4. Compatibility and historical data policy
 
@@ -94,22 +94,22 @@ This option adds security and operational complexity and must not be implemented
 
 ## 5. Data and trust boundary inventory
 
-Before implementation, produce a mapping from each persisted field to its integrity/authenticity policy:
+The following inventory is the required Option B protection scope. Any excluded field must be explicitly documented with its assurance level and rationale before implementation:
 
 | Data | Current mechanism | G-D requirement |
 |---|---|---|
-| Evidence record | Canonical SHA-256 in `EvidenceRecord.integrity` | Authenticate full semantic record and identity if Option B |
-| Replay Stage result | Canonical SHA-256 result digest | Authenticate result and owning stage/cycle identity if Option B |
-| Replay operation result | Canonical SHA-256 result digest | Authenticate operation identity, kind, parent, tenant scope, and result if Option B |
-| Action Plan | Canonical SHA-256 JSON digest | Authenticate ordered Action contract descriptors and plan identity if Option B |
-| Replay input fingerprints | SHA-256 fingerprints | Decide whether these remain deterministic identity fingerprints or require authentication as part of a signed parent record |
-| Claim/lease/ownership state | Structural checks, transactions, owner tokens, and generation fencing | Authenticate security-relevant lifecycle state or replace mutable state with authenticated transitions; prove stale-owner and generation fencing remains intact |
+| Evidence record | Canonical SHA-256 in legacy records | HMAC-authenticate the complete semantic record, evidence ID, kind, source, subject, version, collection time, trace, and payload |
+| Replay Stage result and input | Canonical SHA-256 fingerprints/results in legacy records | HMAC-authenticate the stage identity, cycle/tenant scope, parent identity, input fingerprint, result, status, and relevant execution metadata |
+| Replay operation result and input | Canonical SHA-256 fingerprints/results in legacy records | HMAC-authenticate operation identity, kind, ordinal, parent Action/Rollback, tenant/cycle scope, input fingerprint, and result |
+| Action Plan | Canonical SHA-256 JSON digest in legacy records | HMAC-authenticate plan identity, ordered Action descriptors, contract IDs, implementation/rollback versions, and replay policy |
+| Replay input fingerprints | SHA-256 deterministic identity fingerprints in legacy records | Keep as deterministic lookup/conflict identifiers only when the complete semantic input is also bound into an authenticated parent/stage/operation envelope; never treat an unkeyed fingerprint alone as proof of authenticity |
+| Claim/lease/ownership state | Transactions, owner tokens, and generation fencing | Authenticate security-relevant claim transitions, including cycle identity, fingerprint, state, generation, attempts, owner/lease transition, evidence linkage, and parent references; preserve atomic compare-and-set and stale-owner fencing |
 
 Do not implement only `EvidenceRecord` HMAC while continuing to describe the entire replay ledger as authenticated. Scope every claim to the exact protected data.
 
 ## 6. Proposed implementation boundaries for Option B
 
-If Option B is selected, prepare a separate implementation PR with the following layers:
+Implement the selected Option B in a separate implementation PR with the following layers:
 
 1. `infrastructure/security/integrity.py`: typed protocol and immutable authentication metadata; standard-library HMAC implementation.
 2. Key-provider boundary: active signing key and lookup by key ID; no concrete secret-manager dependency until deployment target is selected.
@@ -141,7 +141,7 @@ For Option B, tests must cover at least:
 - Readiness and Runtime policy cannot be downgraded by editing a metadata value stored only in SQLite.
 - Concurrency and partial-write failure leave no accepted record with a missing or mismatched tag.
 
-For Option A, tests and documentation must instead demonstrate the declared bounded threat model and verify filesystem/access-control assumptions at the deployment layer where possible.
+The test suite must prove the selected Option B guarantees and explicitly verify the documented non-guarantees.
 
 ## 8. Security guarantees and explicit non-guarantees
 
