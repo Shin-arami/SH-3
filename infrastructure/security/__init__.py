@@ -16,13 +16,13 @@ from .integrity import (
 )
 
 __all__ = [
-    "EvidenceRecord",
-    "EvidenceStore",
     "CANONICALIZATION_VERSION",
-    "HMACKeyProvider",
-    "HMACSHA256IntegrityProvider",
     "INTEGRITY_ALGORITHM_HMAC_SHA256",
     "INTEGRITY_FORMAT_VERSION",
+    "EvidenceRecord",
+    "EvidenceStore",
+    "HMACKeyProvider",
+    "HMACSHA256IntegrityProvider",
     "IntegrityContext",
     "IntegrityMetadata",
     "IntegrityProvider",
