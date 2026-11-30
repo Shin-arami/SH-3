@@ -1,17 +1,18 @@
 # P3-2G G-D — Persistent Replay Integrity Trust Boundary
 
-- **Status:** Design gate / implementation not started
+- **Status:** G-D1 standalone authenticated-envelope core implemented and locally validated on feature branch; persistent-store integration not started
 - **Finding:** G-04
 - **Severity:** P1
 - **Target branch:** `v2.2-development`
 - **Audit baseline:** `03938815b608f6499f797f2b9ed3ae1c14a614ae`
 - **Current verified implementation baseline:** `53ed58bb813066b9b3b1bbff80dd6329c90d2336`
+- **G-D1 feature branch base:** `b8bb7ec0dbc87bbac903de45214c40c3d64e4240`
 
 ## 1. Purpose
 
 Define exactly what SH-3 persistent replay integrity values prove, which adversaries are in scope, and whether a database writer must be prevented from silently rewriting both a record and its digest.
 
-This document is a design and acceptance plan. **Option B is selected.** It does not add code, change the database schema, provision keys, rotate keys, or authorize a production operation.
+This document is the design and acceptance plan. **Option B is selected.** A separate G-D1 feature branch now contains a standalone authenticated-envelope core and has passed local validation. That work does not integrate persistence paths, change the database schema, provision keys, rotate keys, or authorize a production operation.
 
 ## 2. Verified current implementation
 
@@ -111,7 +112,7 @@ Do not implement only `EvidenceRecord` HMAC while continuing to describe the ent
 
 Implement the selected Option B in a separate implementation PR with the following layers:
 
-1. `infrastructure/security/integrity.py`: typed protocol and immutable authentication metadata; standard-library HMAC implementation.
+1. `infrastructure/security/integrity.py`: typed protocols, immutable authentication metadata, and strict domain-separated canonicalization. The injected `HMACKeyProvider` performs active-key signing and retained-key verification; the test-only adapter uses Python's standard-library `hmac` and `hashlib`. A production adapter remains a separate deployment-specific task.
 2. Key-provider boundary: active signing key and lookup by key ID; no concrete secret-manager dependency until deployment target is selected.
 3. Canonicalization: versioned, domain-separated serialization shared by Evidence, Stage, Operation, and Action Plan records.
 4. Persistence adapters: explicit integrity-policy injection; no hidden global key state.
@@ -171,8 +172,12 @@ G-D is complete only when:
 - Ruff, Mypy, focused tests, full pytest, and backup/restore compatibility checks pass.
 - Any required schema migration is explicit, backed up, transactional, and separately approved.
 
-## 10. Recommended next action
+## 10. Recommended next action after G-D1
 
-Option B has been selected. The next implementation design must inventory all persisted fields, finalize the strict authenticated-envelope/canonicalization format, define the external key-provider contract and workload authorization, and specify the legacy-read and schema-version-2 migration policy. Decide separately whether production requires an external monotonic checkpoint/append-only trust anchor for deletion, truncation, and snapshot rollback detection.
+G-D1 has added a standalone authenticated-envelope core on branch `feat/p3-2g-g-d1-integrity-core` and local validation completed with 18 focused tests passed, Ruff passed, Mypy reporting no issues in 425 source files, 1,454 full-suite tests passed, and `git diff --check` passed. These are local feature-branch results, not GitHub CI results or a merged release.
 
-No production database migration, data re-signing, or key rotation is authorized by this plan.
+The implementation binds purpose, record kind, record ID, optional tenant/cycle/parent identity, key ID, format version, canonicalization version, and semantic payload into a strict domain-separated canonical envelope. It exposes typed integrity/key-provider protocols and immutable authentication metadata. The actual HMAC signing and verification operation is delegated to the injected `HMACKeyProvider`; the test adapter is not a production key provider.
+
+Next, finalize deployment-specific workload authorization and external key custody, implement and review the production key-provider adapter, and integrate authenticated envelopes into every required persistence path in Sections 5 and 6. Define the explicit legacy-read policy and whether persisted-layout changes require schema version 2. Any persistence-layout or schema-metadata change requires an explicit schema-version migration, a verified pre-migration backup, transactional DDL, restore/rollback tests, and compatibility evidence. Separately decide how to detect deletion, truncation, and snapshot rollback using an external monotonic checkpoint or independently protected append-only trust anchor.
+
+G-D remains open. No production key provisioning, schema migration, legacy data re-signing, key rotation, or production operations are authorized by this plan.
