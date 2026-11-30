@@ -1,9 +1,10 @@
 # P3-2G — Persistent Replay Remediation Status
 
-- **Status date:** 2026-11-28 (JST)
+- **Status date:** 2026-11-29 (JST)
 - **Repository:** `Shin-arami/SH-3`
-- **Branch:** `v2.2-development`
-- **Verified branch head:** `53ed58bb813066b9b3b1bbff80dd6329c90d2336`
+- **Target branch:** `v2.2-development`
+- **G-D1 implementation branch:** `feat/p3-2g-g-d1-integrity-core`
+- **Implementation base commit:** `b8bb7ec0dbc87bbac903de45214c40c3d64e4240`
 - **Baseline audit:** `p3-2g-persistent-replay-production-readiness-audit.md`
 - **Purpose:** Track remediation against the immutable 2026-11-27 audit baseline.
 
@@ -15,12 +16,12 @@ This status record does not replace the original audit evidence or imply that al
 
 ## 2. Finding status
 
-| Finding | Severity | Status at 2026-11-28 | Evidence / remaining work |
+| Finding | Severity | Status at 2026-11-29 | Evidence / remaining work |
 |---|---:|---|---|
 | G-01 — Branch protection and automated CI/Security | P0 | **CLOSED** | `v2.2-development` reports protected=true; required checks are `CI Required Checks` and `Security Required Checks`. CI/Security workflows include the active branch, Linux/Windows Python 3.12, and immutable Action SHAs. PR #2 produced green CI/Security and platform checks. |
 | G-02 — Durable Action compatibility fingerprinting | P0 | **CLOSED** | PR #1 merged at `b3950db252acc1c7a379100795309cf3d754c8c2`. Persisted Action Plan v2 binds Action name, contract ID, implementation version, rollback version, and replay policy; mismatches fail closed. See `p3-2g-g-b-action-contract-compatibility.md`. |
 | G-03 — Database schema lifecycle | P1 | **CLOSED** | PR #2 merged at `53ed58bb813066b9b3b1bbff80dd6329c90d2336`. Dedicated `sh3_schema_metadata.schema_version`, explicit 0→1 migration, verified pre-migration backup, transactional DDL, fail-closed Runtime readiness, and explicit version-0 restore-then-migrate regression test are merged. |
-| G-04 — Database-writer authenticity | P1 | **OPEN — Option B selected; implementation pending** | Adopt externally keyed HMAC-SHA-256 for authenticated persistent records. The DB-only writer is in scope; key-provider compromise and runtime/host compromise are separate threats. HMAC does not by itself detect deletion, truncation, or rollback to a previously valid snapshot. See `p3-2g-g-d-integrity-trust-boundary.md`. |
+| G-04 — Database-writer authenticity | P1 | **OPEN — G-D1 standalone core locally validated; persistence integration pending** | The G-D1 feature branch adds a typed authenticated-envelope core, immutable metadata, and strict domain-separated canonicalization. Local validation passed (18 focused tests; Ruff; Mypy across 425 source files; 1,454 full-suite tests passed). The actual HMAC operation remains behind the injected key-provider contract; no production adapter, real keys, or persistent-store integration is included. G-04 remains open. See `p3-2g-g-d-integrity-trust-boundary.md` and `p3-2g-g-d1-integrity-core-contract.md`. |
 | G-05 — Retention and coordinated pruning | P1 | **OPEN** | Define retention classes, coordinated archive/prune invariants, maintenance locking, audit trail, and scale benchmarks. |
 | G-06 — Ignore rules for database artifacts | P1 | **OPEN** | `.gitignore` still lacks explicit database, SQLite sidecar, backup, snapshot, and local `var/` exclusions; add repository artifact guard. |
 | G-07 — Security reporting policy | P2 | **OPEN** | Add a real `SECURITY.md` and verify the private reporting channel before publishing contact instructions. |
@@ -36,8 +37,16 @@ This status record does not replace the original audit evidence or imply that al
 - **Selected design:** Option B — authenticated persistent records using HMAC-SHA-256.
 - **In-scope attacker:** an actor able to read and modify the SQLite database and its local artifacts, including changing records and recomputing unkeyed SHA-256 digests, but unable to obtain HMAC keys or invoke authorized signing operations.
 - **Explicit limitation:** HMAC authenticates protected record content and bound identity. It does not alone prove database freshness/completeness or detect deletion, truncation, replay of a previously valid snapshot, or rollback. Those guarantees require a separate external monotonic checkpoint or append-only trust anchor, or an explicitly approved risk exception.
-- **Implementation status:** not started. No keys, schema changes, migrations, re-signing, or production operations are authorized by this decision record.
+- **Implementation status:** G-D1 standalone authenticated-envelope core implemented and locally validated on `feat/p3-2g-g-d1-integrity-core`; not yet merged. It binds record identity and semantic payload in a versioned canonical envelope and delegates HMAC signing/verification to an injected `HMACKeyProvider`. A production adapter, workload authorization, persistent-store integration, schema migration, and deployment controls remain pending. No real keys, migrations, legacy re-signing, or production operations are authorized.
 
+### G-D1 feature-branch local validation (2026-11-29 JST)
+
+- Focused Integrity Core tests: 18 passed.
+- Ruff: passed for `integrity.py` and `test_integrity.py`.
+- Mypy: no issues in 425 source files.
+- Full pytest: 1,454 passed.
+- `git diff --check` and staged-diff check: passed.
+- These are local results from the feature branch. GitHub CI/Security checks have not yet run for this implementation, and no production persistence integration is claimed.
 ## 4. Merged remediation evidence
 
 ### G-A — Repository governance and CI/Security
@@ -65,7 +74,7 @@ This status record does not replace the original audit evidence or imply that al
 
 ## 5. Updated execution priority
 
-1. **G-D — G-04 Integrity trust boundary.** Option B is selected: define the DB-writer threat boundary, external key custody, authenticated-record format, legacy-data policy, and separate rollback/completeness controls before implementing cryptographic code.
+1. **G-D — G-04 Integrity trust boundary.** Option B is selected. G-D1's standalone authenticated-envelope core and local validation are complete on the feature branch; next finalize deployment workload authorization and external key custody, implement/review the production key-provider adapter, and integrate authentication into every inventoried persistence path. Define legacy-read, schema-migration, backup/restore, and independent rollback/completeness controls. Keep G-04 open until the end-to-end persistence and operational requirements are implemented and reviewed.
 2. **G-E — G-05/G-06/G-08 Retention, storage hygiene, tenancy.** Resolve the tenancy invariant before implementing coordinated retention across tenant-scoped rows.
 3. **G-F — G-09/G-10 Crash and notification semantics.** Preserve the current best-effort event contract unless a durable delivery requirement is formally accepted.
 4. **G-G — G-07/G-12/G-13 Production operations and backend acceptance.** These require verified reporting ownership and deployment/backend evidence, not only unit tests.
