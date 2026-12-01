@@ -1,18 +1,18 @@
 # P3-2G G-D — Persistent Replay Integrity Trust Boundary
 
-- **Status:** G-D1 standalone authenticated-envelope core implemented and locally validated on feature branch; persistent-store integration not started
+- **Status:** G-D1 authenticated-envelope core merged in PR #5; G-D2 SDK-neutral external-service adapter contract prepared separately; persistent-store integration and deployment-specific service backend remain pending
 - **Finding:** G-04
 - **Severity:** P1
 - **Target branch:** `v2.2-development`
 - **Audit baseline:** `03938815b608f6499f797f2b9ed3ae1c14a614ae`
-- **Current verified implementation baseline:** `53ed58bb813066b9b3b1bbff80dd6329c90d2336`
-- **G-D1 feature branch base:** `b8bb7ec0dbc87bbac903de45214c40c3d64e4240`
+- **Current verified implementation baseline:** `735ea953102a24d7aad526b7aa84034f9f90ee99`
+- **G-D1 merge commit:** `735ea953102a24d7aad526b7aa84034f9f90ee99` (PR #5)
 
 ## 1. Purpose
 
 Define exactly what SH-3 persistent replay integrity values prove, which adversaries are in scope, and whether a database writer must be prevented from silently rewriting both a record and its digest.
 
-This document is the design and acceptance plan. **Option B is selected.** A separate G-D1 feature branch now contains a standalone authenticated-envelope core and has passed local validation. That work does not integrate persistence paths, change the database schema, provision keys, rotate keys, or authorize a production operation.
+This document is the design and acceptance plan. **Option B is selected.** G-D1's standalone authenticated-envelope core is merged. It does not integrate persistence paths, change the database schema, provision keys, rotate keys, or authorize a production operation. The G-D2 adapter contract is SDK-neutral and does not itself supply a cloud SDK, workload identity, or key custody implementation.
 
 ## 2. Verified current implementation
 
@@ -91,7 +91,7 @@ Implementation remains gated on concrete deployment key custody, workload author
 - Do not use an automatic startup migration to upgrade trust labels.
 - If the chosen format changes persisted columns or schema metadata, add a new explicit schema migration to schema version 2 (or a later ordered version), a verified pre-migration backup, transactional DDL, restore/rollback tests, and a compatibility window. Do not repurpose G-C's schema version 1 in place.
 - In authenticated mode, the default is to reject legacy unkeyed `sha256:` records as authenticated evidence. A narrowly scoped, externally configured legacy-read mode may be provided for reviewed transition/recovery only; it must preserve the legacy label, must not permit a database value to enable it, and must never claim historical authenticity. New writes in authenticated mode must use HMAC.
-- Key rotation must preserve the ability to verify records signed by retained prior keys until the retention policy permits retirement.
+- Key rotation must preserve the ability to verify records signed with retained prior keys until the retention policy permits retirement.
 
 ## 5. Data and trust boundary inventory
 
@@ -110,18 +110,19 @@ Do not implement only `EvidenceRecord` HMAC while continuing to describe the ent
 
 ## 6. Proposed implementation boundaries for Option B
 
-Implement the selected Option B in a separate implementation PR with the following layers:
+Implement the selected Option B in separate, reviewable implementation PRs with the following layers:
 
-1. `infrastructure/security/integrity.py`: typed protocols, immutable authentication metadata, and strict domain-separated canonicalization. The injected `HMACKeyProvider` performs active-key signing and retained-key verification; the test-only adapter uses Python's standard-library `hmac` and `hashlib`. A production adapter remains a separate deployment-specific task.
-2. Key-provider boundary: active signing key and lookup by key ID; no concrete secret-manager dependency until deployment target is selected.
-3. Canonicalization: versioned, domain-separated serialization shared by Evidence, Stage, Operation, and Action Plan records.
-4. Persistence adapters: explicit integrity-policy injection; no hidden global key state.
-5. Readiness: report authentication mode and fail closed according to externally configured policy. A database-controlled flag alone must not be able to downgrade authenticated mode.
-6. Backup/restore: preserve tags and require the matching verification key IDs at restore/readiness time. The backup is not independently trusted merely because record tags verify; freshness/rollback policy is separate.
-7. Migration: add an explicit schema version 2 (or later) migration when persistence layout changes; preserve legacy SHA-256 values exactly and mark them as legacy; no implicit re-signing or authenticity upgrade.
-8. Operations: define secret provisioning, least privilege, workload identity, key rotation, revocation, backup/restore access, recovery, and loss-of-key behavior.
-9. Claim and lease lifecycle: include the security-relevant state in the inventory and protect ownership/generation transitions without weakening existing atomic compare-and-set and fencing behavior.
-10. Provider execution: define latency, timeout, availability, and transaction boundaries so an external provider cannot create unbounded SQLite write-lock durations.
+1. `infrastructure/security/integrity.py`: typed protocols, immutable authentication metadata, and strict domain-separated canonicalization. The injected `HMACKeyProvider` performs active-key signing and retained-key verification; G-D1 is merged in PR #5.
+2. `infrastructure/security/external_hmac_key_provider.py`: an SDK-neutral adapter from a deployment-specific external HMAC service client to `HMACKeyProvider`. It applies an exact purpose allowlist, validates service results, and forwards a finite per-request timeout. It does not implement workload credentials, a vendor SDK, or key custody.
+3. Deployment-specific service client: bind server-side authorization to the SH-3 workload identity and approved purpose; implement bounded RPC deadlines, key-version immutability, constant-time verification, and rotation/revocation behavior. Do not select a vendor until the deployment target is approved.
+4. Canonicalization: versioned, domain-separated serialization shared by Evidence, Stage, Operation, and Action Plan records.
+5. Persistence adapters: explicit integrity-policy injection; no hidden global key state.
+6. Readiness: report authentication mode and fail closed according to externally configured policy. A database-controlled flag alone must not be able to downgrade authenticated mode.
+7. Backup/restore: preserve tags and require the matching verification key IDs at restore/readiness time. The backup is not independently trusted merely because record tags verify; freshness/rollback policy is separate.
+8. Migration: add a new explicit schema migration if persistence layout changes; preserve legacy SHA-256 values exactly and mark them as legacy; no implicit re-signing or authenticity upgrade.
+9. Operations: define least privilege, workload identity, key rotation, revocation, backup/restore access, recovery, and loss-of-key behavior.
+10. Claim and lease lifecycle: include the security-relevant state in the inventory and protect ownership/generation transitions without weakening existing atomic compare-and-set and fencing behavior.
+11. Provider execution: keep remote key-provider calls outside SQLite write transactions where possible. Bound every remote call and test its timeout, availability, and failure behavior so an external provider cannot create unbounded SQLite write-lock durations.
 
 Keep dependencies flowing downward in the SH-3 architecture. Do not add key-management dependencies to Foundation or make infrastructure import deployment-specific providers.
 
@@ -141,6 +142,7 @@ For Option B, tests must cover at least:
 - G-C schema migration preserves legacy tags exactly and does not mark legacy rows authenticated.
 - Readiness and Runtime policy cannot be downgraded by editing a metadata value stored only in SQLite.
 - Concurrency and partial-write failure leave no accepted record with a missing or mismatched tag.
+- External key-provider adapters enforce a finite request timeout, approved purpose scope, strict response types, and fail-closed service errors.
 
 The test suite must prove the selected Option B guarantees and explicitly verify the documented non-guarantees.
 
@@ -172,12 +174,12 @@ G-D is complete only when:
 - Ruff, Mypy, focused tests, full pytest, and backup/restore compatibility checks pass.
 - Any required schema migration is explicit, backed up, transactional, and separately approved.
 
-## 10. Recommended next action after G-D1
+## 10. Current implementation state and next action
 
-G-D1 has added a standalone authenticated-envelope core on branch `feat/p3-2g-g-d1-integrity-core` and local validation completed with 18 focused tests passed, Ruff passed, Mypy reporting no issues in 425 source files, 1,454 full-suite tests passed, and `git diff --check` passed. These are local feature-branch results, not GitHub CI results or a merged release.
+G-D1's authenticated-envelope core is merged in PR #5 at `735ea953102a24d7aad526b7aa84034f9f90ee99`. The merged code binds purpose, record kind, record ID, optional tenant/cycle/parent identity, key ID, format version, canonicalization version, and semantic payload into a strict domain-separated canonical envelope. It delegates the HMAC operation to the injected `HMACKeyProvider`; no production key material or vendor SDK is included.
 
-The implementation binds purpose, record kind, record ID, optional tenant/cycle/parent identity, key ID, format version, canonicalization version, and semantic payload into a strict domain-separated canonical envelope. It exposes typed integrity/key-provider protocols and immutable authentication metadata. The actual HMAC signing and verification operation is delegated to the injected `HMACKeyProvider`; the test adapter is not a production key provider.
+G-D2 is limited to an SDK-neutral external-service adapter contract. Its implementation must enforce the locally configured exact purpose allowlist, validate key IDs/tags/result types, forward a finite per-request timeout, and propagate service failures without retry or digest fallback. The remote client must separately enforce workload identity and purpose authorization server-side, protect key custody, and honor the passed request deadline. A local allowlist is defense in depth, not a substitute for service-side authorization.
 
-Next, finalize deployment-specific workload authorization and external key custody, implement and review the production key-provider adapter, and integrate authenticated envelopes into every required persistence path in Sections 5 and 6. Define the explicit legacy-read policy and whether persisted-layout changes require schema version 2. Any persistence-layout or schema-metadata change requires an explicit schema-version migration, a verified pre-migration backup, transactional DDL, restore/rollback tests, and compatibility evidence. Separately decide how to detect deletion, truncation, and snapshot rollback using an external monotonic checkpoint or independently protected append-only trust anchor.
+After this adapter boundary is validated and merged, select the actual deployment target before implementing its SDK client or provisioning workload identity and keys. Then integrate authenticated envelopes into every required persistence path in Sections 5 and 6. Define the legacy-read policy, backup/restore procedure, key rotation/recovery, and whether persisted-layout changes require schema version 2. Any persistence-layout or schema-metadata change requires an explicit migration, verified pre-migration backup, transactional DDL, restore/rollback tests, and compatibility evidence. Separately decide whether to deploy an external monotonic checkpoint or protected append-only trust anchor for deletion/truncation/rollback detection.
 
-G-D remains open. No production key provisioning, schema migration, legacy data re-signing, key rotation, or production operations are authorized by this plan.
+G-04 remains OPEN. No production key provisioning, schema migration, legacy data re-signing, key rotation, or production operation is authorized by this plan.

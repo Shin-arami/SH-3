@@ -1,6 +1,14 @@
 from __future__ import annotations
 
 from .evidence import EvidenceRecord, EvidenceStore
+from .external_hmac_key_provider import (
+    ExternalHMACKeyProvider,
+    ExternalHMACKeyService,
+    HMACKeyServiceAuthorizationError,
+    HMACKeyServiceError,
+    HMACKeyServiceTimeoutError,
+    HMACKeyServiceUnavailableError,
+)
 from .integrity import (
     CANONICALIZATION_VERSION,
     INTEGRITY_ALGORITHM_HMAC_SHA256,
@@ -21,7 +29,13 @@ __all__ = [
     "INTEGRITY_FORMAT_VERSION",
     "EvidenceRecord",
     "EvidenceStore",
+    "ExternalHMACKeyProvider",
+    "ExternalHMACKeyService",
     "HMACKeyProvider",
+    "HMACKeyServiceAuthorizationError",
+    "HMACKeyServiceError",
+    "HMACKeyServiceTimeoutError",
+    "HMACKeyServiceUnavailableError",
     "HMACSHA256IntegrityProvider",
     "IntegrityContext",
     "IntegrityMetadata",
