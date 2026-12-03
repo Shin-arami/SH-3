@@ -107,7 +107,13 @@ def test_check_accepts_store_created_schema(tmp_path: Path) -> None:
 
     assert report.evidence_count == 0
     assert report.replay_claim_count == 0
-    assert report.schema_version == 1
+    assert report.schema_version == 2
+    with sqlite3.connect(database) as connection:
+        column = next(
+            item for item in connection.execute("PRAGMA table_info(sh3_evidence_records)")
+            if item[1] == "integrity_metadata"
+        )
+    assert column[3] == 0
 
 
 def test_check_rejects_nullable_required_claim_column(tmp_path: Path) -> None:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from .evidence import EvidenceRecord, EvidenceStore
+from .evidence_integrity import EvidenceIntegrityMode
 from .external_hmac_key_provider import (
     ExternalHMACKeyProvider,
     ExternalHMACKeyService,
@@ -27,6 +28,7 @@ __all__ = [
     "CANONICALIZATION_VERSION",
     "INTEGRITY_ALGORITHM_HMAC_SHA256",
     "INTEGRITY_FORMAT_VERSION",
+    "EvidenceIntegrityMode",
     "EvidenceRecord",
     "EvidenceStore",
     "ExternalHMACKeyProvider",

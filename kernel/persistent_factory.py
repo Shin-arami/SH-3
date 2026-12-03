@@ -6,6 +6,8 @@ from os import PathLike
 from pathlib import Path
 
 from infrastructure.event_bus import EventPublisher
+from infrastructure.security.evidence_integrity import EvidenceIntegrityMode
+from infrastructure.security.integrity import IntegrityProvider
 from infrastructure.security.persistent_replay_runtime import (
     PersistentReplayStores,
     create_persistent_replay_stores,
@@ -46,6 +48,8 @@ def create_persistent_sh3_kernel(
     timeout_seconds: float = _DEFAULT_TIMEOUT_SECONDS,
     create_if_missing: bool = False,
     environ: Mapping[str, str] | None = None,
+    evidence_integrity_mode: EvidenceIntegrityMode = EvidenceIntegrityMode.LEGACY_ONLY,
+    integrity_provider: IntegrityProvider | None = None,
 ) -> PersistentKernelRuntime:
     """Create a kernel whose evidence and replay claims share one SQLite DB.
 
@@ -60,6 +64,8 @@ def create_persistent_sh3_kernel(
         timeout_seconds=timeout_seconds,
         create_if_missing=create_if_missing,
         environ=environ,
+        evidence_integrity_mode=evidence_integrity_mode,
+        integrity_provider=integrity_provider,
     )
     kernel = SH3Kernel(
         event_publisher=event_publisher,

@@ -116,12 +116,17 @@ def test_readiness_is_read_only_and_runtime_refuses_unversioned_database(
     assert "sh3_replay_operations" not in before_tables
 
 
-def test_migration_0_to_1_preserves_evidence_and_claim_rows_and_creates_backup(
+def test_migration_0_to_2_preserves_legacy_evidence_and_claim_rows_and_creates_backup(
     tmp_path: Path,
 ) -> None:
     database = tmp_path / "legacy.sqlite3"
     backup = tmp_path / "legacy-before-migration.sqlite3"
     evidence_id, integrity = _legacy_database(database)
+    with sqlite3.connect(database) as connection:
+        legacy_record_json = connection.execute(
+            "SELECT record_json FROM sh3_evidence_records WHERE evidence_id = ?",
+            (evidence_id,),
+        ).fetchone()[0]
 
     report = migrate_persistent_replay_database(
         database,
@@ -130,15 +135,15 @@ def test_migration_0_to_1_preserves_evidence_and_claim_rows_and_creates_backup(
     )
 
     assert report.source_schema_version == 0
-    assert report.target_schema_version == CURRENT_SCHEMA_VERSION == 1
-    assert report.applied_migrations == ("0001_complete_replay_schema",)
+    assert report.target_schema_version == CURRENT_SCHEMA_VERSION == 2
+    assert report.applied_migrations == ("0001_complete_replay_schema", "0002_evidence_hmac_metadata")
     assert report.already_current is False
     assert report.backup_path == backup.resolve()
     assert backup.is_file()
-    assert report.readiness.schema_version == 1
+    assert report.readiness.schema_version == 2
     assert report.readiness.evidence_count == 1
     assert report.readiness.replay_claim_count == 1
-    assert _schema_version(database) == 1
+    assert _schema_version(database) == 2
     assert {
         "sh3_schema_metadata",
         "sh3_evidence_records",
@@ -150,7 +155,7 @@ def test_migration_0_to_1_preserves_evidence_and_claim_rows_and_creates_backup(
 
     with sqlite3.connect(database) as connection:
         migrated_evidence = connection.execute(
-            "SELECT record_json, integrity FROM sh3_evidence_records WHERE evidence_id = ?",
+            "SELECT record_json, integrity, integrity_metadata FROM sh3_evidence_records WHERE evidence_id = ?",
             (evidence_id,),
         ).fetchone()
         migrated_claim = connection.execute(
@@ -159,12 +164,14 @@ def test_migration_0_to_1_preserves_evidence_and_claim_rows_and_creates_backup(
             ("learning-cycle:migration-test",),
         ).fetchone()
     assert migrated_evidence is not None
+    assert migrated_evidence[0] == legacy_record_json
     assert migrated_evidence[1] == integrity
+    assert migrated_evidence[2] is None
     assert migrated_claim == ("sha256:migration-test", "released", 1, 1)
 
     stores = create_persistent_replay_stores(database)
     assert stores.database_path == database.resolve()
-    assert check_database(database).schema_version == 1
+    assert check_database(database).schema_version == 2
 
 
 def test_migration_requires_explicit_confirmation_and_verified_backup_path(
@@ -232,7 +239,7 @@ def test_migration_rejects_future_schema_version_without_mutation(
                            "schema_version INTEGER NOT NULL CHECK (schema_version >= 1), "
                            "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
         connection.execute("INSERT INTO sh3_schema_metadata "
-                           "(singleton, schema_version) VALUES (1, 2)")
+                           "(singleton, schema_version) VALUES (1, 3)")
     before_tables = _table_names(database)
 
     with pytest.raises(PersistentReplayReadinessError, match="no supported migration path"):
@@ -240,7 +247,7 @@ def test_migration_rejects_future_schema_version_without_mutation(
             database, backup, confirm_migration=True
         )
 
-    assert _schema_version(database) == 2
+    assert _schema_version(database) == 3
     assert _table_names(database) == before_tables
     assert not backup.exists()
 
@@ -298,8 +305,8 @@ def test_pre_migration_backup_can_be_explicitly_restored_and_migrated(
         confirm_migration=True,
     )
     assert migration.source_schema_version == 0
-    assert migration.target_schema_version == 1
-    assert _schema_version(source) == 1
+    assert migration.target_schema_version == 2
+    assert _schema_version(source) == 2
     assert _schema_version(pre_migration_backup) == 0
 
     # Ordinary restore remains fail-closed for a pre-migration backup.
@@ -333,9 +340,9 @@ def test_pre_migration_backup_can_be_explicitly_restored_and_migrated(
         confirm_migration=True,
     )
     assert recovered_migration.source_schema_version == 0
-    assert recovered_migration.target_schema_version == 1
+    assert recovered_migration.target_schema_version == 2
     assert recovered_migration.backup_path == recovered_copy_backup.resolve()
-    assert _schema_version(recovered_copy) == 1
+    assert _schema_version(recovered_copy) == 2
     assert _schema_version(recovered_copy_backup) == 0
     assert recovered_migration.readiness.evidence_count == 1
     assert recovered_migration.readiness.replay_claim_count == 1
@@ -345,3 +352,162 @@ def test_pre_migration_backup_can_be_explicitly_restored_and_migrated(
         ).fetchone()
     assert migrated_user_version_row is not None
     assert migrated_user_version_row[0] == 115000
+
+
+
+def test_migration_1_to_2_failure_rolls_back_column_and_version(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from infrastructure.security import persistent_replay_migrate as migration_module
+    from infrastructure.security.persistent_schema import apply_schema_v1
+
+    database = tmp_path / "version-one-failure.sqlite3"
+    backup = tmp_path / "version-one-failure-backup.sqlite3"
+    _legacy_database(database)
+    with sqlite3.connect(database, isolation_level=None) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        apply_schema_v1(connection)
+        connection.execute("COMMIT")
+    original_apply = migration_module.apply_schema_v2
+
+    def fail_after_ddl(connection: sqlite3.Connection) -> None:
+        original_apply(connection)
+        raise RuntimeError("injected schema-v2 migration failure")
+
+    monkeypatch.setattr(migration_module, "apply_schema_v2", fail_after_ddl)
+    with pytest.raises(RuntimeError, match="injected schema-v2 migration failure"):
+        migrate_persistent_replay_database(
+            database, backup, confirm_migration=True
+        )
+
+    assert backup.is_file()
+    assert _schema_version(backup) == 1
+    assert _schema_version(database) == 1
+    with sqlite3.connect(database) as connection:
+        columns = {
+            str(row[1])
+            for row in connection.execute("PRAGMA table_info(sh3_evidence_records)")
+        }
+        user_version = connection.execute("PRAGMA user_version").fetchone()[0]
+    assert "integrity_metadata" not in columns
+    assert user_version == 115000
+
+
+def test_migration_1_to_2_adds_nullable_metadata_without_rewriting_legacy_rows(
+    tmp_path: Path,
+) -> None:
+    from infrastructure.security.persistent_schema import (
+        PersistentSchemaMigrationRequiredError,
+        apply_schema_v1,
+    )
+    from infrastructure.security.persistent_store import SQLiteEvidenceStore
+
+
+    database = tmp_path / "version-one.sqlite3"
+    backup = tmp_path / "version-one-backup.sqlite3"
+    evidence_id, integrity = _legacy_database(database)
+    with sqlite3.connect(database) as connection:
+        legacy_record_json = connection.execute(
+            "SELECT record_json FROM sh3_evidence_records WHERE evidence_id = ?",
+            (evidence_id,),
+        ).fetchone()[0]
+    with sqlite3.connect(database, isolation_level=None) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        apply_schema_v1(connection)
+        connection.execute("COMMIT")
+    assert _schema_version(database) == 1
+    with pytest.raises(PersistentSchemaMigrationRequiredError, match="schema version 1"):
+        SQLiteEvidenceStore(database)
+    with pytest.raises(PersistentReplayReadinessError, match="schema version 1"):
+        create_persistent_replay_stores(database)
+
+    report = migrate_persistent_replay_database(
+        database, backup, confirm_migration=True
+    )
+
+    assert report.source_schema_version == 1
+    assert report.target_schema_version == 2
+    assert report.applied_migrations == ("0002_evidence_hmac_metadata",)
+    assert _schema_version(backup) == 1
+    assert _schema_version(database) == 2
+    with sqlite3.connect(database) as connection:
+        user_version = connection.execute("PRAGMA user_version").fetchone()[0]
+        row = connection.execute(
+            "SELECT record_json, integrity, integrity_metadata FROM sh3_evidence_records WHERE evidence_id = ?",
+            (evidence_id,),
+        ).fetchone()
+        column = next(
+            item for item in connection.execute("PRAGMA table_info(sh3_evidence_records)")
+            if item[1] == "integrity_metadata"
+        )
+    assert user_version == 115000
+    assert row is not None
+    assert row[0] == legacy_record_json
+    assert row[1] == integrity
+    assert row[2] is None
+    assert column[3] == 0
+
+
+def test_schema_v1_backup_can_be_explicitly_restored_and_migrated_to_v2(
+    tmp_path: Path,
+) -> None:
+    from infrastructure.security.persistent_schema import apply_schema_v1
+
+    source = tmp_path / "version-one-source.sqlite3"
+    backup = tmp_path / "version-one-backup.sqlite3"
+    rejected_destination = tmp_path / "version-one-rejected-restore.sqlite3"
+    restored = tmp_path / "version-one-restored.sqlite3"
+    migration_backup = tmp_path / "version-one-restored-pre-v2.sqlite3"
+    evidence_id, integrity = _legacy_database(source)
+
+    with sqlite3.connect(source, isolation_level=None) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        apply_schema_v1(connection)
+        connection.execute("COMMIT")
+    with sqlite3.connect(source) as connection:
+        record_json_before = connection.execute(
+            "SELECT record_json FROM sh3_evidence_records WHERE evidence_id = ?",
+            (evidence_id,),
+        ).fetchone()[0]
+
+    with (
+        sqlite3.connect(source) as source_connection,
+        sqlite3.connect(backup) as backup_connection,
+    ):
+        source_connection.backup(backup_connection)
+
+    with pytest.raises(PersistentReplayReadinessError, match="schema version 1"):
+        restore_database(backup, rejected_destination)
+    assert not rejected_destination.exists()
+
+    restore_report = restore_database(
+        backup,
+        restored,
+        allow_legacy_schema=True,
+    )
+    assert restore_report.schema_version == 1
+    assert _schema_version(restored) == 1
+    with pytest.raises(PersistentReplayReadinessError, match="schema version 1"):
+        check_database(restored)
+
+    migration = migrate_persistent_replay_database(
+        restored,
+        migration_backup,
+        confirm_migration=True,
+    )
+    assert migration.source_schema_version == 1
+    assert migration.target_schema_version == 2
+    assert migration.applied_migrations == ("0002_evidence_hmac_metadata",)
+    assert _schema_version(restored) == 2
+    assert _schema_version(migration_backup) == 1
+    with sqlite3.connect(restored) as connection:
+        row = connection.execute(
+            "SELECT record_json, integrity, integrity_metadata "
+            "FROM sh3_evidence_records WHERE evidence_id = ?",
+            (evidence_id,),
+        ).fetchone()
+    assert row is not None
+    assert row[0] == record_json_before
+    assert row[1] == integrity
+    assert row[2] is None
