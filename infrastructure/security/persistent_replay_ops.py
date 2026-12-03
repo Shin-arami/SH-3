@@ -28,6 +28,8 @@ from infrastructure.security.persistent_schema import (
     CURRENT_SCHEMA_VERSION,
     PersistentSchemaError,
     read_schema_version,
+    validate_schema_v1_objects,
+    validate_schema_v2_objects,
 )
 from infrastructure.security.persistent_store import ReplayStageKey
 
@@ -43,7 +45,8 @@ __all__ = [
 
 _EVIDENCE_TABLE = "sh3_evidence_records"
 _CLAIM_TABLE = "sh3_replay_claims"
-_EVIDENCE_COLUMNS = {"evidence_id", "record_json", "integrity", "created_at"}
+_EVIDENCE_COLUMNS_V1 = {"evidence_id", "record_json", "integrity", "created_at"}
+_EVIDENCE_COLUMNS_V2 = _EVIDENCE_COLUMNS_V1 | {"integrity_metadata"}
 _CLAIM_COLUMNS = {
     "cycle_id",
     "fingerprint",
@@ -1069,8 +1072,9 @@ def check_database(
     timeout_seconds: float = _DEFAULT_TIMEOUT_SECONDS,
     _connection: sqlite3.Connection | None = None,
     _allow_unversioned_schema: bool = False,
+    _allow_legacy_schema: bool = False,
 ) -> DatabaseReadinessReport:
-    """Run read-only SQLite and SH-3 evidence/claim consistency checks."""
+    """Run structural SQLite and legacy Evidence digest checks, not HMAC verification."""
     timeout = _timeout(timeout_seconds)
     path = _existing_database(database_path)
     try:
@@ -1088,9 +1092,11 @@ def check_database(
                     raise PersistentReplayReadinessError(
                         f"database schema metadata is invalid: {exc}"
                     ) from exc
-                if schema_version != CURRENT_SCHEMA_VERSION and not (
-                    _allow_unversioned_schema and schema_version == 0
-                ):
+                legacy_allowed = (
+                    (_allow_unversioned_schema and schema_version == 0)
+                    or (_allow_legacy_schema and schema_version in {0, 1})
+                )
+                if schema_version != CURRENT_SCHEMA_VERSION and not legacy_allowed:
                     raise PersistentReplayReadinessError(
                         f"database schema version {schema_version} requires explicit "
                         "migration or is unsupported"
@@ -1135,13 +1141,31 @@ def check_database(
                         "database is missing SH-3 table(s): "
                         + ", ".join(sorted(missing_tables))
                     )
+                evidence_columns = (
+                    _EVIDENCE_COLUMNS_V2 if schema_version >= 2 else _EVIDENCE_COLUMNS_V1
+                )
                 _require_columns(
                     connection,
                     _EVIDENCE_TABLE,
-                    _EVIDENCE_COLUMNS,
+                    evidence_columns,
                     primary_key="evidence_id",
-                    not_null=_EVIDENCE_COLUMNS,
+                    not_null=_EVIDENCE_COLUMNS_V1,
                 )
+                try:
+                    if schema_version == 2:
+                        validate_schema_v2_objects(
+                            connection,
+                            validate_indexes=False,
+                        )
+                    elif schema_version == 1:
+                        validate_schema_v1_objects(
+                            connection,
+                            validate_indexes=False,
+                        )
+                except PersistentSchemaError as exc:
+                    raise PersistentReplayReadinessError(
+                        f"schema version {schema_version} validation failed: {exc}"
+                    ) from exc
                 _require_columns(
                     connection,
                     _CLAIM_TABLE,
@@ -1468,6 +1492,7 @@ def _create_verified_snapshot(
     *,
     timeout_seconds: float,
     _allow_unversioned_schema: bool = False,
+    _allow_legacy_schema: bool = False,
 ) -> DatabaseReadinessReport:
     timeout = _timeout(timeout_seconds)
     source = _existing_database(source_path)
@@ -1484,6 +1509,11 @@ def _create_verified_snapshot(
             **(
                 {"_allow_unversioned_schema": True}
                 if _allow_unversioned_schema
+                else {}
+            ),
+            **(
+                {"_allow_legacy_schema": True}
+                if _allow_legacy_schema
                 else {}
             ),
         )
@@ -1510,11 +1540,12 @@ def _create_verified_snapshot(
             _require_source_identity(
                 source, source_identity, phase="during snapshot creation"
             )
-            if _allow_unversioned_schema:
+            if _allow_unversioned_schema or _allow_legacy_schema:
                 snapshot_report = check_database(
                     temporary,
                     timeout_seconds=timeout,
-                    _allow_unversioned_schema=True,
+                    _allow_unversioned_schema=_allow_unversioned_schema,
+                    _allow_legacy_schema=_allow_legacy_schema,
                 )
             else:
                 snapshot_report = check_database(
@@ -1588,6 +1619,7 @@ def restore_database(
     *,
     timeout_seconds: float = _DEFAULT_TIMEOUT_SECONDS,
     allow_unversioned_schema: bool = False,
+    allow_legacy_schema: bool = False,
 ) -> DatabaseReadinessReport:
     """Restore a verified backup to a new path without replacing data.
 
@@ -1601,6 +1633,11 @@ def restore_database(
         **(
             {"_allow_unversioned_schema": True}
             if allow_unversioned_schema
+            else {}
+        ),
+        **(
+            {"_allow_legacy_schema": True}
+            if allow_legacy_schema
             else {}
         ),
     )
@@ -1813,6 +1850,14 @@ def _parser() -> argparse.ArgumentParser:
         "--timeout-seconds", type=float, default=_DEFAULT_TIMEOUT_SECONDS
     )
     restore_parser.add_argument(
+        "--allow-legacy-schema",
+        action="store_true",
+        help=(
+            "explicitly restore a verified schema-0 or schema-1 backup; "
+            "the result remains unavailable to Runtime until migrated"
+        ),
+    )
+    restore_parser.add_argument(
         "--json",
         action="store_true",
         help="write a machine-readable JSON operation report to stdout",
@@ -1889,6 +1934,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.backup,
                 args.destination,
                 timeout_seconds=args.timeout_seconds,
+                allow_legacy_schema=args.allow_legacy_schema,
             )
             _print_report(report, action="RESTORE", json_output=args.json)
     except (OSError, ValueError, sqlite3.Error) as exc:

@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
 
+from infrastructure.security.evidence_integrity import EvidenceIntegrityMode
+from infrastructure.security.integrity import IntegrityProvider
 from infrastructure.security.persistent_operation_store import (
     SQLiteReplayOperationStore,
 )
@@ -133,6 +135,8 @@ def create_persistent_replay_stores(
     timeout_seconds: float = _DEFAULT_TIMEOUT_SECONDS,
     create_if_missing: bool = False,
     environ: Mapping[str, str] | None = None,
+    evidence_integrity_mode: EvidenceIntegrityMode = EvidenceIntegrityMode.LEGACY_ONLY,
+    integrity_provider: IntegrityProvider | None = None,
 ) -> PersistentReplayStores:
     """Create runtime stores after checking database lifecycle state.
 
@@ -164,13 +168,21 @@ def create_persistent_replay_stores(
             "provision it explicitly with create_if_missing=True only for first use"
         )
 
-    evidence_store = SQLiteEvidenceStore(path, timeout_seconds=timeout)
+    evidence_store = SQLiteEvidenceStore(
+        path,
+        timeout_seconds=timeout,
+        integrity_mode=evidence_integrity_mode,
+        integrity_provider=integrity_provider,
+    )
     replay_claim_store = SQLiteReplayClaimStore(path, timeout_seconds=timeout)
     replay_stage_store = SQLiteReplayStageStore(path, timeout_seconds=timeout)
     replay_operation_store = SQLiteReplayOperationStore(
         path, timeout_seconds=timeout
     )
     check_database(path, timeout_seconds=timeout)
+    # Structural readiness does not verify HMAC tags. This scan invokes the
+    # injected provider only after the check_database SQLite connection is closed.
+    evidence_store.verify_all()
     return PersistentReplayStores(
         database_path=path,
         evidence_store=evidence_store,

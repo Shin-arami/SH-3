@@ -10,12 +10,16 @@ __all__ = [
     "PersistentSchemaMigrationRequiredError",
     "UnsupportedPersistentSchemaVersionError",
     "apply_schema_v1",
+    "apply_schema_v2",
     "ensure_schema_for_store",
     "read_schema_version",
     "validate_schema_v1_objects",
+    "validate_schema_v2_objects",
 ]
 
-CURRENT_SCHEMA_VERSION = 1
+CURRENT_SCHEMA_VERSION = 2
+_SCHEMA_VERSION_V1 = 1
+_SCHEMA_VERSION_V2 = 2
 _SCHEMA_METADATA_TABLE = "sh3_schema_metadata"
 _SCHEMA_TABLES = frozenset(
     {
@@ -97,7 +101,11 @@ def read_schema_version(connection: sqlite3.Connection) -> int:
     return int(version_value)
 
 
-def validate_schema_v1_objects(connection: sqlite3.Connection) -> None:
+def validate_schema_v1_objects(
+    connection: sqlite3.Connection,
+    *,
+    validate_indexes: bool = True,
+) -> None:
     tables = _user_tables(connection)
     missing_tables = _SCHEMA_TABLES - tables
     if missing_tables:
@@ -105,6 +113,10 @@ def validate_schema_v1_objects(connection: sqlite3.Connection) -> None:
             "version-1 database is missing table(s): "
             + ", ".join(sorted(missing_tables))
         )
+
+    if not validate_indexes:
+        return
+
     indexes = {
         str(row[0])
         for row in connection.execute(
@@ -179,10 +191,10 @@ def apply_schema_v1(connection: sqlite3.Connection) -> None:
                 FOREIGN KEY (cycle_id) REFERENCES sh3_replay_claims(cycle_id),
                 CHECK (
                     (state = 'claimed' AND owner_token IS NOT NULL
-                     AND result_json IS NULL AND result_integrity IS NULL)
+                        AND result_json IS NULL AND result_integrity IS NULL)
                     OR
                     (state = 'completed' AND owner_token IS NULL
-                     AND result_json IS NOT NULL AND result_integrity IS NOT NULL)
+                        AND result_json IS NOT NULL AND result_integrity IS NOT NULL)
                 )
             )
             """,
@@ -220,10 +232,10 @@ def apply_schema_v1(connection: sqlite3.Connection) -> None:
                 ),
                 CHECK (
                     (state = 'claimed' AND owner_token IS NOT NULL
-                     AND result_json IS NULL AND result_integrity IS NULL)
+                        AND result_json IS NULL AND result_integrity IS NULL)
                     OR
                     (state = 'completed' AND owner_token IS NULL
-                     AND result_json IS NOT NULL AND result_integrity IS NOT NULL)
+                        AND result_json IS NOT NULL AND result_integrity IS NOT NULL)
                 )
             )
             """,
@@ -255,14 +267,99 @@ def apply_schema_v1(connection: sqlite3.Connection) -> None:
         connection.execute(
             "INSERT INTO sh3_schema_metadata (singleton, schema_version) "
             "VALUES (1, ?) ON CONFLICT(singleton) DO NOTHING",
-            (CURRENT_SCHEMA_VERSION,),
+            (_SCHEMA_VERSION_V1,),
         )
         version = read_schema_version(connection)
-        if version != CURRENT_SCHEMA_VERSION:
+        if version != _SCHEMA_VERSION_V1:
             raise UnsupportedPersistentSchemaVersionError(
-                f"database schema version {version} is not supported by this migration"
+                f"database schema version {version} is not supported by schema v1"
             )
         validate_schema_v1_objects(connection)
+        if owns_transaction:
+            connection.execute("COMMIT")
+    except Exception:
+        if owns_transaction and connection.in_transaction:
+            connection.execute("ROLLBACK")
+        raise
+
+
+def validate_schema_v2_objects(
+    connection: sqlite3.Connection,
+    *,
+    validate_indexes: bool = True,
+) -> None:
+    """Validate version 1 plus the nullable Evidence HMAC metadata column."""
+    validate_schema_v1_objects(
+        connection,
+        validate_indexes=validate_indexes,
+    )
+
+    columns = {
+        str(row[1]): row
+        for row in connection.execute(
+            "PRAGMA table_info(sh3_evidence_records)"
+        )
+    }
+    metadata_column = columns.get("integrity_metadata")
+    if metadata_column is None:
+        raise PersistentSchemaError(
+            "version-2 database is missing "
+            "sh3_evidence_records.integrity_metadata"
+        )
+    if str(metadata_column[2]).upper() != "TEXT":
+        raise PersistentSchemaError(
+            "sh3_evidence_records.integrity_metadata must use TEXT affinity"
+        )
+    if bool(metadata_column[3]) or int(metadata_column[5]) != 0:
+        raise PersistentSchemaError(
+            "sh3_evidence_records.integrity_metadata "
+            "must be nullable and not a primary key"
+        )
+    if read_schema_version(connection) != _SCHEMA_VERSION_V2:
+        raise UnsupportedPersistentSchemaVersionError(
+            "version-2 object validation requires schema version 2"
+        )
+
+
+def apply_schema_v2(connection: sqlite3.Connection) -> None:
+    """Apply the ordered version-1 to version-2 Evidence metadata migration."""
+    owns_transaction = not connection.in_transaction
+    if owns_transaction:
+        connection.execute("BEGIN IMMEDIATE")
+    try:
+        version = read_schema_version(connection)
+        if version == _SCHEMA_VERSION_V2:
+            validate_schema_v2_objects(connection)
+            if owns_transaction:
+                connection.execute("COMMIT")
+            return
+        if version != _SCHEMA_VERSION_V1:
+            raise UnsupportedPersistentSchemaVersionError(
+                f"schema v2 requires source version 1; found {version}"
+            )
+        columns = {
+            str(row[1])
+            for row in connection.execute("PRAGMA table_info(sh3_evidence_records)")
+        }
+        if "integrity_metadata" in columns:
+            raise PersistentSchemaError(
+                "version-1 database already contains integrity_metadata; refusing ambiguous upgrade"
+            )
+        connection.execute(
+            "ALTER TABLE sh3_evidence_records ADD COLUMN integrity_metadata TEXT"
+        )
+        connection.execute(
+            "UPDATE sh3_schema_metadata SET schema_version = ?, "
+            "updated_at = CURRENT_TIMESTAMP WHERE singleton = 1 AND schema_version = ?",
+            (_SCHEMA_VERSION_V2, _SCHEMA_VERSION_V1),
+        )
+        if connection.execute("SELECT changes()").fetchone()[0] != 1:
+            raise PersistentSchemaError("schema version update was not applied exactly once")
+        if read_schema_version(connection) != _SCHEMA_VERSION_V2:
+            raise UnsupportedPersistentSchemaVersionError(
+                "schema v2 version marker was not written"
+            )
+        validate_schema_v2_objects(connection)
         if owns_transaction:
             connection.execute("COMMIT")
     except Exception:
@@ -276,10 +373,9 @@ def ensure_schema_for_store(
     *,
     timeout_seconds: float,
 ) -> None:
-    """Validate an existing schema or initialize only a truly empty database.
+    """Validate schema v2 or initialize a truly empty database to the current version.
 
-    Existing unversioned SH-3 databases are never repaired by a store
-    constructor. They must go through the explicit migration command.
+    Existing version-0 and version-1 databases require the explicit migration command.
     """
     path = Path(database_path)
     existed_before = path.exists()
@@ -297,19 +393,19 @@ def ensure_schema_for_store(
         connection.execute("PRAGMA foreign_keys = ON")
         version = read_schema_version(connection)
         tables = _user_tables(connection)
-        if version == CURRENT_SCHEMA_VERSION:
-            validate_schema_v1_objects(connection)
+        if version == _SCHEMA_VERSION_V2:
+            validate_schema_v2_objects(connection)
             return
+        if version == _SCHEMA_VERSION_V1 or (version == 0 and tables):
+            raise PersistentSchemaMigrationRequiredError(
+                f"existing database has schema version {version} and requires the "
+                "explicit persistent replay migration command; store constructors "
+                "do not upgrade existing databases"
+            )
         if version != 0:
             raise UnsupportedPersistentSchemaVersionError(
                 f"database schema version {version} is unsupported; "
                 f"this build supports version {CURRENT_SCHEMA_VERSION}"
-            )
-        if tables:
-            raise PersistentSchemaMigrationRequiredError(
-                "existing database has schema version 0 and requires the explicit "
-                "persistent replay migration command; store constructors do not "
-                "upgrade existing databases"
             )
         if existed_before and not was_empty_file:
             raise PersistentSchemaError(
@@ -317,6 +413,14 @@ def ensure_schema_for_store(
                 "use explicit first-use provisioning for a new database"
             )
         connection.execute("PRAGMA journal_mode = WAL")
-        apply_schema_v1(connection)
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            apply_schema_v1(connection)
+            apply_schema_v2(connection)
+            connection.execute("COMMIT")
+        except Exception:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            raise
     finally:
         connection.close()

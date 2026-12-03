@@ -19,13 +19,16 @@ from infrastructure.security.persistent_schema import (
     CURRENT_SCHEMA_VERSION,
     PersistentSchemaError,
     apply_schema_v1,
+    apply_schema_v2,
     read_schema_version,
     validate_schema_v1_objects,
+    validate_schema_v2_objects,
 )
 
 __all__ = [
     "PersistentReplayMigrationReport",
     "apply_schema_v1",
+    "apply_schema_v2",
     "main",
     "migrate_persistent_replay_database",
 ]
@@ -59,12 +62,11 @@ def migrate_persistent_replay_database(
     confirm_migration: bool = False,
     timeout_seconds: float = _DEFAULT_TIMEOUT_SECONDS,
 ) -> PersistentReplayMigrationReport:
-    """Back up and transactionally migrate a supported version-0 database.
+    """Back up and transactionally migrate schema 0->1->2 or 1->2.
 
-    Version-0 means a pre-versioned SH-3 database whose existing tables pass
-    the read-only legacy schema/data checks. The only supported upgrade in this
-    release is 0 -> 1. A migration backup is published and verified before any
-    DDL is executed. DDL and the `sh3_schema_metadata.schema_version` update are committed in one transaction. The existing `PRAGMA user_version` value is preserved unchanged.
+    A version-0 database receives ordered migrations 0001 and 0002. A version-1
+    database receives migration 0002 only. A verified backup is published
+    before DDL, and PRAGMA user_version is preserved unchanged.
     """
     if not isinstance(confirm_migration, bool):
         raise TypeError("confirm_migration must be bool")
@@ -102,27 +104,29 @@ def migrate_persistent_replay_database(
                 already_current=True,
                 readiness=readiness,
             )
-        if source_version != 0:
+        if source_version not in {0, 1}:
             raise PersistentReplayReadinessError(
                 f"database schema version {source_version} has no supported migration path"
             )
 
         # The write reservation prevents another process from changing the
         # source between legacy preflight, online backup, and migration commit.
-        check_database(
-            source,
-            timeout_seconds=timeout,
-            _allow_unversioned_schema=True,
-        )
+        check_database(source, timeout_seconds=timeout, _allow_legacy_schema=True)
         backup = _create_verified_snapshot(
             source,
             backup_path,
             timeout_seconds=timeout,
-            _allow_unversioned_schema=True,
+            _allow_legacy_schema=True,
         )
 
-        apply_schema_v1(connection)
-        validate_schema_v1_objects(connection)
+        applied: list[str] = []
+        if source_version == 0:
+            apply_schema_v1(connection)
+            validate_schema_v1_objects(connection)
+            applied.append("0001_complete_replay_schema")
+        apply_schema_v2(connection)
+        validate_schema_v2_objects(connection)
+        applied.append("0002_evidence_hmac_metadata")
         connection.execute("COMMIT")
     except Exception:
         if connection.in_transaction:
@@ -137,7 +141,7 @@ def migrate_persistent_replay_database(
         backup_path=backup.database_path,
         source_schema_version=source_version,
         target_schema_version=CURRENT_SCHEMA_VERSION,
-        applied_migrations=("0001_complete_replay_schema",),
+        applied_migrations=tuple(applied),
         already_current=False,
         readiness=readiness,
     )
@@ -146,7 +150,7 @@ def migrate_persistent_replay_database(
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Back up and migrate a supported pre-versioned SH-3 persistent replay database."
+            "Back up and migrate a supported schema-version-0 or schema-version-1 SH-3 database."
         )
     )
     parser.add_argument("--database", type=Path, required=True)
@@ -155,7 +159,7 @@ def _parser() -> argparse.ArgumentParser:
         "--confirm-migration",
         action="store_true",
         required=True,
-        help="confirm the explicit version-0 to version-1 database migration",
+        help="confirm the explicit migration to the current supported schema version",
     )
     parser.add_argument(
         "--timeout-seconds", type=float, default=_DEFAULT_TIMEOUT_SECONDS

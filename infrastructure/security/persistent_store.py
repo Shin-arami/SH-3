@@ -16,9 +16,17 @@ from types import MappingProxyType
 from typing import Any
 
 from infrastructure.security import EvidenceRecord, EvidenceStore
+from infrastructure.security.evidence_integrity import EvidenceIntegrityMode
+from infrastructure.security.integrity import (
+    IntegrityContext,
+    IntegrityMetadata,
+    IntegrityProvider,
+    parse_integrity_json,
+)
 from infrastructure.security.persistent_schema import ensure_schema_for_store
 
 __all__ = [
+    "EvidenceIntegrityMode",
     "PersistentEvidenceIntegrityError",
     "ReplayClaim",
     "ReplayClaimBusyError",
@@ -205,15 +213,35 @@ class SQLiteEvidenceStore(EvidenceStore):
     processes can share the same evidence records safely.
     """
 
-    __slots__ = ("_database_path", "_timeout_seconds")
+    __slots__ = (
+        "_database_path",
+        "_integrity_mode",
+        "_integrity_provider",
+        "_timeout_seconds",
+    )
 
     def __init__(
         self,
         database_path: str | PathLike[str],
         *,
         timeout_seconds: float = 5.0,
+        integrity_mode: EvidenceIntegrityMode = EvidenceIntegrityMode.LEGACY_ONLY,
+        integrity_provider: IntegrityProvider | None = None,
     ) -> None:
         EvidenceStore.__init__(self)
+        if not isinstance(integrity_mode, EvidenceIntegrityMode):
+            raise TypeError("integrity_mode must be an EvidenceIntegrityMode")
+        if integrity_mode is EvidenceIntegrityMode.HMAC_REQUIRED and integrity_provider is None:
+            raise ValueError("HMAC_REQUIRED mode requires an IntegrityProvider")
+        if integrity_mode is EvidenceIntegrityMode.LEGACY_ONLY and integrity_provider is not None:
+            raise ValueError("LEGACY_ONLY mode must not be configured with an IntegrityProvider")
+        if integrity_provider is not None and (
+            not callable(getattr(integrity_provider, "authenticate", None))
+            or not callable(getattr(integrity_provider, "verify", None))
+        ):
+            raise TypeError("integrity_provider must implement IntegrityProvider")
+        self._integrity_mode = integrity_mode
+        self._integrity_provider = integrity_provider
         self._database_path, self._timeout_seconds = _database_settings(
             database_path, timeout_seconds
         )
@@ -228,7 +256,8 @@ class SQLiteEvidenceStore(EvidenceStore):
                     evidence_id TEXT PRIMARY KEY NOT NULL,
                     record_json TEXT NOT NULL,
                     integrity TEXT NOT NULL,
-                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    integrity_metadata TEXT
                 )
                 """
             )
@@ -237,6 +266,16 @@ class SQLiteEvidenceStore(EvidenceStore):
     def database_path(self) -> Path:
         """Return the resolved path shared with replay-claim storage."""
         return self._database_path
+
+    @property
+    def integrity_mode(self) -> EvidenceIntegrityMode:
+        """Return the externally configured Evidence integrity policy."""
+        return self._integrity_mode
+
+    @property
+    def integrity_provider(self) -> IntegrityProvider | None:
+        """Return the injected Evidence signer/verifier, if configured."""
+        return self._integrity_provider
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -276,15 +315,118 @@ class SQLiteEvidenceStore(EvidenceStore):
         data = record.to_dict()
         if not isinstance(data, Mapping):
             raise TypeError("EvidenceRecord.to_dict() must return a mapping")
-        encoded = _canonical_json(data)
-        return encoded
+        return _canonical_json(data)
 
     @staticmethod
-    def _decode_record(record_json: str, expected_integrity: str) -> EvidenceRecord:
+    def _integrity_context(record: EvidenceRecord) -> IntegrityContext:
+        return IntegrityContext(
+            purpose="persistent-replay",
+            record_kind="evidence",
+            record_id=record.evidence_id,
+        )
+
+    @staticmethod
+    def _integrity_payload(record: EvidenceRecord) -> dict[str, object]:
+        return {
+            "kind": record.kind,
+            "source": record.source,
+            "subject_id": record.subject_id,
+            "version": record.version,
+            "collected_at": record.collected_at,
+            "payload": dict(record.payload),
+            "trace_id": record.trace_id,
+            "legacy_integrity": record.integrity,
+        }
+
+    @staticmethod
+    def _metadata_json(metadata: IntegrityMetadata) -> str:
+        return json.dumps(
+            metadata.to_dict(),
+            ensure_ascii=False,
+            allow_nan=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+
+    def _authenticate_record(self, record: EvidenceRecord) -> str | None:
+        if self._integrity_mode is EvidenceIntegrityMode.LEGACY_ONLY:
+            return None
+        provider = self._integrity_provider
+        if provider is None:
+            raise PersistentEvidenceIntegrityError(
+                "authenticated Evidence mode has no integrity provider"
+            )
         try:
-            raw = json.loads(record_json)
+            metadata = provider.authenticate(
+                self._integrity_context(record), self._integrity_payload(record)
+            )
+        except Exception as exc:
+            raise PersistentEvidenceIntegrityError(
+                f"Evidence HMAC authentication failed: {record.evidence_id}"
+            ) from exc
+        if not isinstance(metadata, IntegrityMetadata):
+            raise PersistentEvidenceIntegrityError(
+                "integrity provider returned invalid Evidence metadata"
+            )
+        return self._metadata_json(metadata)
+
+    def _verify_metadata(
+        self, record: EvidenceRecord, metadata_json: str | None
+    ) -> None:
+        if metadata_json is None:
+            if self._integrity_mode is EvidenceIntegrityMode.HMAC_REQUIRED:
+                raise PersistentEvidenceIntegrityError(
+                    f"Evidence HMAC metadata is required: {record.evidence_id}"
+                )
+            return
+        provider = self._integrity_provider
+        if provider is None:
+            raise PersistentEvidenceIntegrityError(
+                "persisted Evidence contains HMAC metadata but no verifier is configured"
+            )
+        try:
+            parsed = parse_integrity_json(metadata_json)
+            if not isinstance(parsed, Mapping):
+                raise TypeError("Evidence integrity metadata must be a JSON object")
+            metadata = IntegrityMetadata.from_dict(parsed)
+            if self._metadata_json(metadata) != metadata_json:
+                raise ValueError("Evidence integrity metadata is not canonical JSON")
+            valid = provider.verify(
+                self._integrity_context(record), self._integrity_payload(record), metadata
+            )
+            if type(valid) is not bool or not valid:
+                raise ValueError("Evidence HMAC verification failed")
+        except Exception as exc:
+            raise PersistentEvidenceIntegrityError(
+                f"persisted Evidence HMAC verification failed: {record.evidence_id}"
+            ) from exc
+
+    def _decode_record(
+        self,
+        record_json: str,
+        expected_integrity: str,
+        integrity_metadata_json: str | None,
+        expected_evidence_id: str,
+        *,
+        verify_metadata: bool = True,
+    ) -> EvidenceRecord:
+        try:
+            raw = parse_integrity_json(record_json)
             if not isinstance(raw, Mapping):
                 raise TypeError("stored evidence must be a JSON object")
+            expected_fields = {
+                "evidence_id",
+                "kind",
+                "source",
+                "subject_id",
+                "version",
+                "collected_at",
+                "payload",
+                "trace_id",
+                "integrity",
+            }
+            if set(raw) != expected_fields:
+                raise TypeError("stored Evidence fields do not match the record contract")
             stored_integrity = _text("integrity", raw.get("integrity"))
             if stored_integrity != expected_integrity:
                 raise PersistentEvidenceIntegrityError(
@@ -303,10 +445,16 @@ class SQLiteEvidenceStore(EvidenceStore):
                 collected_at=_text("collected_at", raw.get("collected_at")),
                 payload=payload,
             )
+            if record.evidence_id != expected_evidence_id:
+                raise PersistentEvidenceIntegrityError(
+                    "Evidence row key does not match its record identity"
+                )
             if record.integrity != stored_integrity or not record.verify():
                 raise PersistentEvidenceIntegrityError(
                     f"persisted evidence integrity failed: {record.evidence_id}"
                 )
+            if verify_metadata:
+                self._verify_metadata(record, integrity_metadata_json)
             return record
         except PersistentEvidenceIntegrityError:
             raise
@@ -315,57 +463,118 @@ class SQLiteEvidenceStore(EvidenceStore):
                 "persisted evidence record is malformed"
             ) from exc
 
+    def _snapshot_record(
+        self, record: EvidenceRecord
+    ) -> tuple[str, EvidenceRecord]:
+        '''Capture, decode, and verify one immutable-in-practice JSON snapshot.
+
+        The reconstructed record is detached from the caller's nested mappings.
+        Its legacy digest is checked again after serialization, closing the gap
+        between EvidenceRecord.verify() and JSON encoding. HMAC signs this
+        reconstructed snapshot, and the exact encoded string is what SQLite stores.
+        '''
+        record_json = self._record_json(record)
+        snapshot = self._decode_record(
+            record_json,
+            _text("integrity", record.integrity),
+            None,
+            _text("evidence_id", record.evidence_id),
+            verify_metadata=False,
+        )
+        return record_json, snapshot
+
     def register(self, record: EvidenceRecord) -> EvidenceRecord:
         if not isinstance(record, EvidenceRecord):
             raise TypeError("record must be EvidenceRecord")
-        record_json = self._record_json(record)
-        integrity = _text("integrity", record.integrity)
+
+        # Snapshot before invoking an external provider. The original Evidence
+        # object may contain mutable nested mappings despite its frozen dataclass.
+        record_json, snapshot_record = self._snapshot_record(record)
+        evidence_id = snapshot_record.evidence_id
+        integrity = _text("integrity", snapshot_record.integrity)
+
+        # Duplicate lookup is read-only. Any external HMAC verification happens
+        # after the SQLite connection has closed.
+        with self._connection() as connection:
+            existing = connection.execute(
+                "SELECT evidence_id, record_json, integrity, integrity_metadata "
+                "FROM sh3_evidence_records WHERE evidence_id = ?",
+                (evidence_id,),
+            ).fetchone()
+        if existing is not None:
+            current = self._decode_record(existing[1], existing[2], existing[3], existing[0])
+            if current.integrity != integrity or current.to_dict() != snapshot_record.to_dict():
+                raise ValueError(
+                    "evidence identifier conflicts with an existing record: "
+                    f"{evidence_id}"
+                )
+            return current
+
+        # Sign the reconstructed snapshot, not the caller-owned Evidence object.
+        # HMAC generation completes before BEGIN IMMEDIATE. The row and metadata
+        # are inserted atomically.
+        metadata_json = self._authenticate_record(snapshot_record)
+        raced_existing: tuple[str, str, str | None, str] | None = None
         with self._connection() as connection:
             self._begin(connection)
             try:
                 existing = connection.execute(
-                    "SELECT record_json, integrity FROM sh3_evidence_records "
-                    "WHERE evidence_id = ?",
-                    (record.evidence_id,),
+                    "SELECT evidence_id, record_json, integrity, integrity_metadata "
+                    "FROM sh3_evidence_records WHERE evidence_id = ?",
+                    (evidence_id,),
                 ).fetchone()
                 if existing is not None:
-                    current = self._decode_record(existing[0], existing[1])
-                    if current.integrity != integrity:
-                        raise ValueError(
-                            "evidence identifier conflicts with an existing record: "
-                            f"{record.evidence_id}"
-                        )
+                    raced_existing = (existing[1], existing[2], existing[3], existing[0])
                     self._commit(connection)
-                    return current
-                connection.execute(
-                    "INSERT INTO sh3_evidence_records "
-                    "(evidence_id, record_json, integrity) VALUES (?, ?, ?)",
-                    (record.evidence_id, record_json, integrity),
-                )
-                self._commit(connection)
-                return record
+                else:
+                    connection.execute(
+                        "INSERT INTO sh3_evidence_records "
+                        "(evidence_id, record_json, integrity, integrity_metadata) "
+                        "VALUES (?, ?, ?, ?)",
+                        (evidence_id, record_json, integrity, metadata_json),
+                    )
+                    self._commit(connection)
+                    return snapshot_record
             except Exception:
                 self._rollback(connection)
                 raise
+
+        assert raced_existing is not None
+        current = self._decode_record(*raced_existing)
+        if current.integrity != integrity or current.to_dict() != snapshot_record.to_dict():
+            raise ValueError(
+                "evidence identifier conflicts with an existing record: "
+                f"{evidence_id}"
+            )
+        return current
 
     def get(self, evidence_id: str) -> EvidenceRecord | None:
         _text("evidence_id", evidence_id)
         with self._connection() as connection:
             row = connection.execute(
-                "SELECT record_json, integrity FROM sh3_evidence_records "
-                "WHERE evidence_id = ?",
+                "SELECT evidence_id, record_json, integrity, integrity_metadata "
+                "FROM sh3_evidence_records WHERE evidence_id = ?",
                 (evidence_id,),
             ).fetchone()
         if row is None:
             return None
-        return self._decode_record(row[0], row[1])
+        return self._decode_record(row[1], row[2], row[3], row[0])
 
     def records(self) -> tuple[EvidenceRecord, ...]:
         with self._connection() as connection:
             rows = connection.execute(
-                "SELECT record_json, integrity FROM sh3_evidence_records ORDER BY rowid"
+                "SELECT evidence_id, record_json, integrity, integrity_metadata "
+                "FROM sh3_evidence_records ORDER BY rowid"
             ).fetchall()
-        return tuple(self._decode_record(row[0], row[1]) for row in rows)
+        return tuple(self._decode_record(row[1], row[2], row[3], row[0]) for row in rows)
+
+    def verify_all(self) -> int:
+        """Verify all Evidence rows, including HMAC tags, after database reads end.
+
+        The structural `check_database()` command has no key provider and does not
+        claim HMAC authenticity. Authenticated Runtime startup calls this scan.
+        """
+        return len(self.records())
 
     def contains(self, evidence_id: str) -> bool:
         _text("evidence_id", evidence_id)
