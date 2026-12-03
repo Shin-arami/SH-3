@@ -109,6 +109,53 @@ def _complete(
     )
 
 
+def test_completed_stage_rejects_stale_parent_claim_owner(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "stage-hmac-stale-completion-owner.sqlite3"
+    keys = _TestKeyProvider()
+    claims, stages, key, original_owner, original_generation = _setup(
+        database, keys
+    )
+    _complete(stages, key, original_owner, original_generation)
+
+    assert claims.release(
+        key.cycle_id,
+        original_owner,
+        original_generation,
+        now=NOW + timedelta(seconds=2),
+    )
+    replacement = claims.claim(
+        key.cycle_id,
+        key.cycle_fingerprint,
+        lease_seconds=120.0,
+        now=NOW + timedelta(seconds=3),
+    )
+    assert replacement.status is ReplayClaimStatus.CLAIMED
+    assert replacement.owner_token is not None
+    assert replacement.generation == original_generation + 1
+
+    with pytest.raises(
+        ReplayClaimOwnershipError, match="replay claim ownership was lost"
+    ):
+        stages.complete(
+            key,
+            original_owner,
+            original_generation,
+            {"status": "completed", "score": 0.91},
+            now=NOW + timedelta(seconds=4),
+        )
+
+    replay = stages.begin(
+        key,
+        replacement.owner_token,
+        replacement.generation,
+        now=NOW + timedelta(seconds=4),
+    )
+    assert replay.status is ReplayStageStatus.COMPLETED
+    assert replay.result == {"status": "completed", "score": 0.91}
+
+
 def test_stage_hmac_round_trip_reopen_and_verify_all(tmp_path: Path) -> None:
     database = tmp_path / "stage-hmac.sqlite3"
     keys = _TestKeyProvider()

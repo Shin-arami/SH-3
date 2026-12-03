@@ -1736,11 +1736,23 @@ class SQLiteReplayStageStore(_SQLiteDatabase):
             )
         current = self._execution_from_row(key, snapshot)
         if current.status is ReplayStageStatus.COMPLETED:
+            # Idempotent completion must retain parent-claim fencing. Validate
+            # before exposing conflicts and again after external HMAC verification.
+            validation_time = SQLiteReplayClaimStore._now_timestamp(now)
+            with self._connection() as connection:
+                self._validate_parent_owner(
+                    connection, key, owner_token, generation, validation_time
+                )
             if snapshot[7] != result_json or snapshot[8] != result_integrity:
                 raise ReplayStageConflictError(
                     f"completed replay stage result conflicts: {key.idempotency_key}"
                 )
             self._verify_row_integrity(key, snapshot)
+            validation_time = SQLiteReplayClaimStore._now_timestamp(now)
+            with self._connection() as connection:
+                self._validate_parent_owner(
+                    connection, key, owner_token, generation, validation_time
+                )
             return current
         if current.generation != generation or current.owner_token != owner_token:
             raise ReplayClaimOwnershipError(
