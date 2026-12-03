@@ -1,6 +1,6 @@
 # P3-2G G-D — Persistent Replay Integrity Trust Boundary
 
-- **Status:** G-D1 authenticated-envelope core merged in PR #5; G-D2 SDK-neutral external-service adapter contract prepared separately; persistent-store integration and deployment-specific service backend remain pending
+- **Status:** G-D1/G-D2 authenticated-envelope and provider contract, G-D3A Evidence HMAC, and G-D3B Stage HMAC are merged; G-D3C Operation/Action Plan integration is next; deployment-specific provider backend and production trust controls remain pending
 - **Finding:** G-04
 - **Severity:** P1
 - **Target branch:** `v2.2-development`
@@ -176,10 +176,10 @@ G-D is complete only when:
 
 ## 10. Current implementation state and next action
 
-G-D1's authenticated-envelope core is merged in PR #5 at `735ea953102a24d7aad526b7aa84034f9f90ee99`. The merged code binds purpose, record kind, record ID, optional tenant/cycle/parent identity, key ID, format version, canonicalization version, and semantic payload into a strict domain-separated canonical envelope. It delegates the HMAC operation to the injected `HMACKeyProvider`; no production key material or vendor SDK is included.
+G-D1's authenticated-envelope core is merged in PR #5 at `735ea953102a24d7aad526b7aa84034f9f90ee99`. G-D2's SDK-neutral external HMAC provider contract is merged in PR #6. G-D3A Evidence HMAC is merged in PR #8, and G-D3B Stage Execution HMAC is merged in PR #9 at `f0f5e1912a9ce3916122aff830cf9f69d87e2d1d`. The Stage integration uses schema v3 and an independently injected provider; it does not supply production key material or a vendor SDK.
 
-G-D2 is limited to an SDK-neutral external-service adapter contract. Its implementation must enforce the locally configured exact purpose allowlist, validate key IDs/tags/result types, forward a finite per-request timeout, and propagate service failures without retry or digest fallback. The remote client must separately enforce workload identity and purpose authorization server-side, protect key custody, and honor the passed request deadline. A local allowlist is defense in depth, not a substitute for service-side authorization.
+G-D3C is the next integration boundary: authenticate completed rows in `sh3_replay_operations` and immutable Action Plan content in `sh3_replay_operation_plans`. The design must add explicit schema v4 metadata, retain legacy SHA-256 values without relabeling them, perform external provider calls outside SQLite write transactions, verify on reads/replay/startup, and fail closed on metadata downgrade. Mutable plan ownership fields must be treated separately from immutable plan content so generation takeover does not require unsafe in-transaction signing.
 
-After this adapter boundary is validated and merged, select the actual deployment target before implementing its SDK client or provisioning workload identity and keys. Then integrate authenticated envelopes into every required persistence path in Sections 5 and 6. Define the legacy-read policy, backup/restore procedure, key rotation/recovery, and whether persisted-layout changes require schema version 2. Any persistence-layout or schema-metadata change requires an explicit migration, verified pre-migration backup, transactional DDL, restore/rollback tests, and compatibility evidence. Separately decide whether to deploy an external monotonic checkpoint or protected append-only trust anchor for deletion/truncation/rollback detection.
+G-D3D remains a separate future boundary for Claim/Lease/Ownership state. It must preserve the existing atomic compare-and-set and generation-fencing semantics. Select the actual deployment target before implementing the external SDK client or provisioning workload identity and keys. Define the legacy-read policy, backup/restore procedure, key rotation/recovery, finite provider deadlines, and external monotonic checkpoint or protected append-only trust anchor for deletion/truncation/rollback detection.
 
-G-04 remains OPEN. No production key provisioning, schema migration, legacy data re-signing, key rotation, or production operation is authorized by this plan.
+G-04 remains OPEN. No production key provisioning, production database migration, historical re-signing, key rotation, or production operation is authorized by these code integrations.
