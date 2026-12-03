@@ -17,6 +17,10 @@ from pathlib import Path
 
 from foundation.utils.hash import short_id
 from infrastructure.security import EvidenceRecord
+from infrastructure.security.integrity import (
+    IntegrityMetadata,
+    parse_integrity_json,
+)
 from infrastructure.security.persistent_operation_store import (
     ReplayOperationKey,
     ReplayOperationKind,
@@ -30,6 +34,7 @@ from infrastructure.security.persistent_schema import (
     read_schema_version,
     validate_schema_v1_objects,
     validate_schema_v2_objects,
+    validate_schema_v3_objects,
 )
 from infrastructure.security.persistent_store import ReplayStageKey
 
@@ -74,6 +79,7 @@ _STAGE_COLUMNS = {
     "result_integrity",
     "updated_at",
 }
+_STAGE_COLUMNS_V3 = _STAGE_COLUMNS | {"result_integrity_metadata"}
 _OPERATION_PLAN_TABLE = "sh3_replay_operation_plans"
 _OPERATION_PLAN_COLUMNS = {
     "tenant_scope",
@@ -502,20 +508,23 @@ def _require_replay_stage_state_schema(
 
 def _validate_replay_stage_rows(
     connection: sqlite3.Connection,
+    *,
+    schema_version: int,
 ) -> int:
-    rows = connection.execute(
-        "SELECT idempotency_key, cycle_id, cycle_fingerprint, stage_name, "
+    has_metadata = schema_version >= 3
+    selected = (
+        "idempotency_key, cycle_id, cycle_fingerprint, stage_name, "
         "input_fingerprint, state, generation, attempts, owner_token, "
-        "result_json, result_integrity, updated_at "
-        "FROM sh3_replay_stage_executions ORDER BY idempotency_key"
+        "result_json, result_integrity, updated_at"
+        + (", result_integrity_metadata" if has_metadata else "")
+    )
+    rows = connection.execute(
+        f"SELECT {selected} FROM sh3_replay_stage_executions ORDER BY idempotency_key"
     ).fetchall()
-
     count = 0
     for row in rows:
         try:
-            idempotency_key = _required_text(
-                "idempotency_key", row["idempotency_key"]
-            )
+            idempotency_key = _required_text("idempotency_key", row["idempotency_key"])
             cycle_id = _required_text("cycle_id", row["cycle_id"])
             cycle_fingerprint = _required_text(
                 "cycle_fingerprint", row["cycle_fingerprint"]
@@ -528,7 +537,7 @@ def _validate_replay_stage_rows(
             generation = row["generation"]
             attempts = row["attempts"]
             updated_at = row["updated_at"]
-
+            metadata_json = row["result_integrity_metadata"] if has_metadata else None
             if (
                 isinstance(generation, bool)
                 or not isinstance(generation, int)
@@ -544,16 +553,11 @@ def _validate_replay_stage_rows(
                 or not math.isfinite(float(updated_at))
             ):
                 raise ValueError("stage updated_at is invalid")
-
             expected_key = ReplayStageKey.from_fingerprints(
-                cycle_id,
-                cycle_fingerprint,
-                stage_name,
-                input_fingerprint,
+                cycle_id, cycle_fingerprint, stage_name, input_fingerprint
             )
             if expected_key.idempotency_key != idempotency_key:
                 raise ValueError("stage idempotency key does not match identity")
-
             parent = connection.execute(
                 "SELECT fingerprint, generation FROM sh3_replay_claims "
                 "WHERE cycle_id = ?",
@@ -563,19 +567,18 @@ def _validate_replay_stage_rows(
                 raise ValueError("stage row does not match its parent replay claim")
             if generation > int(parent["generation"]):
                 raise ValueError("stage generation is newer than its parent claim")
-
             owner_token = row["owner_token"]
             result_json = row["result_json"]
             result_integrity = row["result_integrity"]
-
             if state == "claimed":
                 if (
-                    not isinstance(owner_token, str)
-                    or not owner_token.strip()
-                    or result_json is not None
-                    or result_integrity is not None
+                    not isinstance(owner_token, str) or not owner_token.strip()
+                    or result_json is not None or result_integrity is not None
+                    or metadata_json is not None
                 ):
-                    raise ValueError("claimed stage ownership/result fields conflict")
+                    raise ValueError(
+                        "claimed stage ownership/result/metadata fields conflict"
+                    )
             elif state == "completed":
                 if (
                     owner_token is not None
@@ -583,37 +586,42 @@ def _validate_replay_stage_rows(
                     or not isinstance(result_integrity, str)
                 ):
                     raise ValueError("completed stage ownership/result fields conflict")
-
                 parsed = json.loads(result_json)
                 if not isinstance(parsed, Mapping):
                     raise ValueError("completed stage result is not a JSON object")
                 canonical = json.dumps(
-                    parsed,
-                    ensure_ascii=False,
-                    allow_nan=False,
-                    sort_keys=True,
-                    separators=(",", ":"),
+                    parsed, ensure_ascii=False, allow_nan=False,
+                    sort_keys=True, separators=(",", ":"),
                 )
                 if canonical != result_json:
                     raise ValueError("completed stage result is not canonical JSON")
                 digest = (
-                    "sha256:"
-                    + hashlib.sha256(result_json.encode("utf-8")).hexdigest()
+                    "sha256:" + hashlib.sha256(result_json.encode("utf-8")).hexdigest()
                 )
                 if digest != result_integrity:
                     raise ValueError("completed stage result integrity mismatch")
+                if metadata_json is not None:
+                    metadata = parse_integrity_json(metadata_json)
+                    if not isinstance(metadata, Mapping):
+                        raise ValueError("Stage integrity metadata is not an object")
+                    parsed_metadata = IntegrityMetadata.from_dict(metadata)
+                    canonical_metadata = json.dumps(
+                        parsed_metadata.to_dict(), ensure_ascii=False, allow_nan=False,
+                        sort_keys=True, separators=(",", ":"),
+                    )
+                    if canonical_metadata != metadata_json:
+                        raise ValueError(
+                            "Stage integrity metadata is not canonical JSON"
+                        )
             else:
                 raise ValueError(f"unknown stage state: {state}")
-
         except PersistentReplayReadinessError:
             raise
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
             raise PersistentReplayReadinessError(
                 "replay stage execution failed application integrity verification"
             ) from exc
-
         count += 1
-
     return count
 
 
@@ -1094,7 +1102,7 @@ def check_database(
                     ) from exc
                 legacy_allowed = (
                     (_allow_unversioned_schema and schema_version == 0)
-                    or (_allow_legacy_schema and schema_version in {0, 1})
+                    or (_allow_legacy_schema and schema_version in {0, 1, 2})
                 )
                 if schema_version != CURRENT_SCHEMA_VERSION and not legacy_allowed:
                     raise PersistentReplayReadinessError(
@@ -1152,7 +1160,9 @@ def check_database(
                     not_null=_EVIDENCE_COLUMNS_V1,
                 )
                 try:
-                    if schema_version == 2:
+                    if schema_version == 3:
+                        validate_schema_v3_objects(connection, validate_indexes=False)
+                    elif schema_version == 2:
                         validate_schema_v2_objects(
                             connection,
                             validate_indexes=False,
@@ -1308,7 +1318,7 @@ def check_database(
                     _require_columns(
                         connection,
                         _STAGE_TABLE,
-                        _STAGE_COLUMNS,
+                        _STAGE_COLUMNS_V3 if schema_version >= 3 else _STAGE_COLUMNS,
                         primary_key="idempotency_key",
                         not_null={
                             "idempotency_key",
@@ -1325,7 +1335,7 @@ def check_database(
                     _require_replay_stage_state_schema(connection)
                     _require_replay_stage_parent_foreign_key(connection)
                     replay_stage_execution_count = _validate_replay_stage_rows(
-                        connection
+                        connection, schema_version=schema_version
                     )
                 if _OPERATION_TABLE in tables:
                     _require_replay_operation_schema(connection)

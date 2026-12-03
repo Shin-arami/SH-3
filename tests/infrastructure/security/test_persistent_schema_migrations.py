@@ -135,15 +135,15 @@ def test_migration_0_to_2_preserves_legacy_evidence_and_claim_rows_and_creates_b
     )
 
     assert report.source_schema_version == 0
-    assert report.target_schema_version == CURRENT_SCHEMA_VERSION == 2
-    assert report.applied_migrations == ("0001_complete_replay_schema", "0002_evidence_hmac_metadata")
+    assert report.target_schema_version == CURRENT_SCHEMA_VERSION == 3
+    assert report.applied_migrations == ("0001_complete_replay_schema", "0002_evidence_hmac_metadata", "0003_stage_hmac_metadata")
     assert report.already_current is False
     assert report.backup_path == backup.resolve()
     assert backup.is_file()
-    assert report.readiness.schema_version == 2
+    assert report.readiness.schema_version == 3
     assert report.readiness.evidence_count == 1
     assert report.readiness.replay_claim_count == 1
-    assert _schema_version(database) == 2
+    assert _schema_version(database) == 3
     assert {
         "sh3_schema_metadata",
         "sh3_evidence_records",
@@ -171,7 +171,7 @@ def test_migration_0_to_2_preserves_legacy_evidence_and_claim_rows_and_creates_b
 
     stores = create_persistent_replay_stores(database)
     assert stores.database_path == database.resolve()
-    assert check_database(database).schema_version == 2
+    assert check_database(database).schema_version == 3
 
 
 def test_migration_requires_explicit_confirmation_and_verified_backup_path(
@@ -239,7 +239,7 @@ def test_migration_rejects_future_schema_version_without_mutation(
                            "schema_version INTEGER NOT NULL CHECK (schema_version >= 1), "
                            "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
         connection.execute("INSERT INTO sh3_schema_metadata "
-                           "(singleton, schema_version) VALUES (1, 3)")
+                           "(singleton, schema_version) VALUES (1, 4)")
     before_tables = _table_names(database)
 
     with pytest.raises(PersistentReplayReadinessError, match="no supported migration path"):
@@ -247,7 +247,7 @@ def test_migration_rejects_future_schema_version_without_mutation(
             database, backup, confirm_migration=True
         )
 
-    assert _schema_version(database) == 3
+    assert _schema_version(database) == 4
     assert _table_names(database) == before_tables
     assert not backup.exists()
 
@@ -305,8 +305,8 @@ def test_pre_migration_backup_can_be_explicitly_restored_and_migrated(
         confirm_migration=True,
     )
     assert migration.source_schema_version == 0
-    assert migration.target_schema_version == 2
-    assert _schema_version(source) == 2
+    assert migration.target_schema_version == 3
+    assert _schema_version(source) == 3
     assert _schema_version(pre_migration_backup) == 0
 
     # Ordinary restore remains fail-closed for a pre-migration backup.
@@ -340,9 +340,9 @@ def test_pre_migration_backup_can_be_explicitly_restored_and_migrated(
         confirm_migration=True,
     )
     assert recovered_migration.source_schema_version == 0
-    assert recovered_migration.target_schema_version == 2
+    assert recovered_migration.target_schema_version == 3
     assert recovered_migration.backup_path == recovered_copy_backup.resolve()
-    assert _schema_version(recovered_copy) == 2
+    assert _schema_version(recovered_copy) == 3
     assert _schema_version(recovered_copy_backup) == 0
     assert recovered_migration.readiness.evidence_count == 1
     assert recovered_migration.readiness.replay_claim_count == 1
@@ -427,10 +427,10 @@ def test_migration_1_to_2_adds_nullable_metadata_without_rewriting_legacy_rows(
     )
 
     assert report.source_schema_version == 1
-    assert report.target_schema_version == 2
-    assert report.applied_migrations == ("0002_evidence_hmac_metadata",)
+    assert report.target_schema_version == 3
+    assert report.applied_migrations == ("0002_evidence_hmac_metadata", "0003_stage_hmac_metadata")
     assert _schema_version(backup) == 1
-    assert _schema_version(database) == 2
+    assert _schema_version(database) == 3
     with sqlite3.connect(database) as connection:
         user_version = connection.execute("PRAGMA user_version").fetchone()[0]
         row = connection.execute(
@@ -497,9 +497,9 @@ def test_schema_v1_backup_can_be_explicitly_restored_and_migrated_to_v2(
         confirm_migration=True,
     )
     assert migration.source_schema_version == 1
-    assert migration.target_schema_version == 2
-    assert migration.applied_migrations == ("0002_evidence_hmac_metadata",)
-    assert _schema_version(restored) == 2
+    assert migration.target_schema_version == 3
+    assert migration.applied_migrations == ("0002_evidence_hmac_metadata", "0003_stage_hmac_metadata")
+    assert _schema_version(restored) == 3
     assert _schema_version(migration_backup) == 1
     with sqlite3.connect(restored) as connection:
         row = connection.execute(

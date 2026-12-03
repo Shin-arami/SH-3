@@ -13,7 +13,7 @@ from os import PathLike
 from pathlib import Path
 from secrets import token_hex
 from types import MappingProxyType
-from typing import Any
+from typing import Any, cast
 
 from infrastructure.security import EvidenceRecord, EvidenceStore
 from infrastructure.security.evidence_integrity import EvidenceIntegrityMode
@@ -24,6 +24,7 @@ from infrastructure.security.integrity import (
     parse_integrity_json,
 )
 from infrastructure.security.persistent_schema import ensure_schema_for_store
+from infrastructure.security.replay_stage_integrity import ReplayStageIntegrityMode
 
 __all__ = [
     "EvidenceIntegrityMode",
@@ -37,6 +38,7 @@ __all__ = [
     "ReplayStageBusyError",
     "ReplayStageConflictError",
     "ReplayStageExecution",
+    "ReplayStageIntegrityMode",
     "ReplayStageKey",
     "ReplayStageStatus",
     "SQLiteEvidenceStore",
@@ -1170,7 +1172,6 @@ class ReplayStageKey:
         _text("cycle_fingerprint", self.cycle_fingerprint)
         _text("stage_name", self.stage_name)
         _text("input_fingerprint", self.input_fingerprint)
-
         expected = _replay_stage_key_digest(
             self.cycle_id,
             self.cycle_fingerprint,
@@ -1190,17 +1191,12 @@ class ReplayStageKey:
     ) -> ReplayStageKey:
         if not isinstance(input_payload, Mapping):
             raise TypeError("input_payload must be a mapping")
-
         input_json = _canonical_json(input_payload)
         input_fingerprint = (
-            "sha256:"
-            + hashlib.sha256(input_json.encode("utf-8")).hexdigest()
+            "sha256:" + hashlib.sha256(input_json.encode("utf-8")).hexdigest()
         )
         return cls.from_fingerprints(
-            cycle_id,
-            cycle_fingerprint,
-            stage_name,
-            input_fingerprint,
+            cycle_id, cycle_fingerprint, stage_name, input_fingerprint
         )
 
     @classmethod
@@ -1213,10 +1209,7 @@ class ReplayStageKey:
     ) -> ReplayStageKey:
         return cls(
             idempotency_key=_replay_stage_key_digest(
-                cycle_id,
-                cycle_fingerprint,
-                stage_name,
-                input_fingerprint,
+                cycle_id, cycle_fingerprint, stage_name, input_fingerprint
             ),
             cycle_id=cycle_id,
             cycle_fingerprint=cycle_fingerprint,
@@ -1239,14 +1232,12 @@ class ReplayStageExecution:
             raise TypeError("key must be ReplayStageKey")
         if not isinstance(self.status, ReplayStageStatus):
             raise TypeError("status must be ReplayStageStatus")
-
         for name, value in (
             ("generation", self.generation),
             ("attempts", self.attempts),
         ):
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
-
         if self.status is ReplayStageStatus.CLAIMED:
             _text("owner_token", self.owner_token)
             if self.result is not None:
@@ -1256,11 +1247,7 @@ class ReplayStageExecution:
                 raise ValueError("completed stage must not retain an owner token")
             if not isinstance(self.result, Mapping):
                 raise TypeError("completed stage result must be a mapping")
-            object.__setattr__(
-                self,
-                "result",
-                MappingProxyType(dict(self.result)),
-            )
+            object.__setattr__(self, "result", MappingProxyType(dict(self.result)))
 
 
 def _decode_replay_stage_result(
@@ -1271,11 +1258,9 @@ def _decode_replay_stage_result(
         raw = json.loads(result_json)
         if not isinstance(raw, Mapping):
             raise TypeError("stage result must be a JSON object")
-
         canonical = _canonical_json(raw)
         if canonical != result_json:
             raise ValueError("stage result is not canonical JSON")
-
         if _replay_stage_result_integrity(canonical) != expected_integrity:
             raise PersistentEvidenceIntegrityError(
                 "persisted replay stage result integrity failed"
@@ -1290,32 +1275,54 @@ def _decode_replay_stage_result(
 
 
 class SQLiteReplayStageStore(_SQLiteDatabase):
-    """Durable stage execution ledger fenced by the parent replay claim.
+    """Durable Stage ledger; HMAC authenticates completed result snapshots."""
 
-    Stage rows share the replay-claim database. A completed result can be
-    replayed by a newer generation. An unfinished row can be taken over only
-    after the parent claim has moved to a newer generation.
-    """
+    __slots__ = ("_integrity_mode", "_integrity_provider")
 
-    __slots__ = ()
+    _SELECT_ROW = (
+        "SELECT cycle_fingerprint, stage_name, input_fingerprint, state, "
+        "generation, attempts, owner_token, result_json, result_integrity, "
+        "cycle_id, updated_at, result_integrity_metadata "
+        "FROM sh3_replay_stage_executions WHERE idempotency_key = ?"
+    )
 
     def __init__(
         self,
         database_path: str | PathLike[str],
         *,
         timeout_seconds: float = 5.0,
+        integrity_mode: ReplayStageIntegrityMode = ReplayStageIntegrityMode.LEGACY_ONLY,
+        integrity_provider: IntegrityProvider | None = None,
     ) -> None:
+        if not isinstance(integrity_mode, ReplayStageIntegrityMode):
+            raise TypeError("integrity_mode must be a ReplayStageIntegrityMode")
+        if (
+            integrity_mode is ReplayStageIntegrityMode.HMAC_REQUIRED
+            and integrity_provider is None
+        ):
+            raise ValueError("HMAC_REQUIRED mode requires an IntegrityProvider")
+        if (
+            integrity_mode is ReplayStageIntegrityMode.LEGACY_ONLY
+            and integrity_provider is not None
+        ):
+            raise ValueError(
+                "LEGACY_ONLY mode must not be configured with an IntegrityProvider"
+            )
+        if integrity_provider is not None and (
+            not callable(getattr(integrity_provider, "authenticate", None))
+            or not callable(getattr(integrity_provider, "verify", None))
+        ):
+            raise TypeError("integrity_provider must implement IntegrityProvider")
+        self._integrity_mode = integrity_mode
+        self._integrity_provider = integrity_provider
         super().__init__(database_path, timeout_seconds=timeout_seconds)
         with self._connection() as connection:
             parent = connection.execute(
-                "SELECT 1 FROM sqlite_master "
-                "WHERE type = 'table' AND name = 'sh3_replay_claims'"
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                "AND name = 'sh3_replay_claims'"
             ).fetchone()
             if parent is None:
-                raise ValueError(
-                    "SQLiteReplayStageStore requires sh3_replay_claims"
-                )
-
+                raise ValueError("SQLiteReplayStageStore requires sh3_replay_claims")
             connection.execute("PRAGMA journal_mode = WAL")
             connection.execute(
                 """
@@ -1325,37 +1332,29 @@ class SQLiteReplayStageStore(_SQLiteDatabase):
                     cycle_fingerprint TEXT NOT NULL,
                     stage_name TEXT NOT NULL,
                     input_fingerprint TEXT NOT NULL,
-                    state TEXT NOT NULL
-                        CHECK (state IN ('claimed', 'completed')),
+                    state TEXT NOT NULL CHECK (state IN ('claimed', 'completed')),
                     generation INTEGER NOT NULL CHECK (generation >= 1),
                     attempts INTEGER NOT NULL CHECK (attempts >= 1),
                     owner_token TEXT,
                     result_json TEXT,
                     result_integrity TEXT,
                     updated_at REAL NOT NULL,
-                    FOREIGN KEY (cycle_id)
-                        REFERENCES sh3_replay_claims(cycle_id),
+                    result_integrity_metadata TEXT,
+                    FOREIGN KEY (cycle_id) REFERENCES sh3_replay_claims(cycle_id),
                     CHECK (
-                        (
-                            state = 'claimed'
-                            AND owner_token IS NOT NULL
-                            AND result_json IS NULL
-                            AND result_integrity IS NULL
-                        )
+                        (state = 'claimed' AND owner_token IS NOT NULL
+                            AND result_json IS NULL AND result_integrity IS NULL
+                            AND result_integrity_metadata IS NULL)
                         OR
-                        (
-                            state = 'completed'
-                            AND owner_token IS NULL
+                        (state = 'completed' AND owner_token IS NULL
                             AND result_json IS NOT NULL
-                            AND result_integrity IS NOT NULL
-                        )
+                            AND result_integrity IS NOT NULL)
                     )
                 )
                 """
             )
             connection.execute(
-                "CREATE INDEX IF NOT EXISTS "
-                "sh3_replay_stage_cycle_state_idx "
+                "CREATE INDEX IF NOT EXISTS sh3_replay_stage_cycle_state_idx "
                 "ON sh3_replay_stage_executions(cycle_id, state)"
             )
 
@@ -1368,16 +1367,14 @@ class SQLiteReplayStageStore(_SQLiteDatabase):
         current_time: float,
     ) -> None:
         row = connection.execute(
-            "SELECT fingerprint, state, generation, owner_token, "
-            "lease_expires_at FROM sh3_replay_claims WHERE cycle_id = ?",
+            "SELECT fingerprint, state, generation, owner_token, lease_expires_at "
+            "FROM sh3_replay_claims WHERE cycle_id = ?",
             (key.cycle_id,),
         ).fetchone()
-
         if row is None:
             raise ReplayClaimOwnershipError(
                 f"replay claim is missing for {key.cycle_id}"
             )
-
         fingerprint, state, stored_generation, stored_owner, lease = row
         if fingerprint != key.cycle_fingerprint:
             raise ReplayClaimConflictError(
@@ -1402,18 +1399,10 @@ class SQLiteReplayStageStore(_SQLiteDatabase):
         row: tuple[Any, ...],
     ) -> ReplayStageExecution:
         (
-            cycle_fingerprint,
-            stage_name,
-            input_fingerprint,
-            state,
-            generation,
-            attempts,
-            owner_token,
-            result_json,
-            result_integrity,
-            cycle_id,
+            cycle_fingerprint, stage_name, input_fingerprint, state, generation,
+            attempts, owner_token, result_json, result_integrity, cycle_id,
+            updated_at, metadata_json,
         ) = row
-
         if (
             cycle_id != key.cycle_id
             or cycle_fingerprint != key.cycle_fingerprint
@@ -1423,7 +1412,6 @@ class SQLiteReplayStageStore(_SQLiteDatabase):
             raise ReplayStageConflictError(
                 f"replay stage identity conflicts for {key.idempotency_key}"
             )
-
         if (
             isinstance(generation, bool)
             or not isinstance(generation, int)
@@ -1431,71 +1419,193 @@ class SQLiteReplayStageStore(_SQLiteDatabase):
             or isinstance(attempts, bool)
             or not isinstance(attempts, int)
             or attempts < 1
+            or isinstance(updated_at, bool) or not isinstance(updated_at, (int, float))
+            or not math.isfinite(float(updated_at))
         ):
             raise PersistentEvidenceIntegrityError(
-                "persisted replay stage ownership metadata is invalid"
+                "persisted replay stage ownership or timestamp metadata is invalid"
             )
-
         if state == ReplayStageStatus.CLAIMED.value:
             if (
-                not isinstance(owner_token, str)
-                or not owner_token.strip()
-                or result_json is not None
-                or result_integrity is not None
+                not isinstance(owner_token, str) or not owner_token.strip()
+                or result_json is not None or result_integrity is not None
+                or metadata_json is not None
             ):
                 raise PersistentEvidenceIntegrityError(
                     "persisted claimed replay stage is inconsistent"
                 )
             return ReplayStageExecution(
-                key=key,
-                status=ReplayStageStatus.CLAIMED,
-                generation=generation,
-                attempts=attempts,
-                owner_token=owner_token,
+                key=key, status=ReplayStageStatus.CLAIMED,
+                generation=generation, attempts=attempts, owner_token=owner_token,
             )
-
         if state == ReplayStageStatus.COMPLETED.value:
             if (
-                owner_token is not None
-                or not isinstance(result_json, str)
+                owner_token is not None or not isinstance(result_json, str)
                 or not isinstance(result_integrity, str)
             ):
                 raise PersistentEvidenceIntegrityError(
                     "persisted completed replay stage is inconsistent"
                 )
-            result = _decode_replay_stage_result(
-                result_json,
-                result_integrity,
-            )
+            result = _decode_replay_stage_result(result_json, result_integrity)
             return ReplayStageExecution(
-                key=key,
-                status=ReplayStageStatus.COMPLETED,
-                generation=generation,
-                attempts=attempts,
-                owner_token=None,
+                key=key, status=ReplayStageStatus.COMPLETED,
+                generation=generation, attempts=attempts, owner_token=None,
                 result=result,
             )
+        raise PersistentEvidenceIntegrityError(f"unknown replay stage state: {state}")
 
-        raise PersistentEvidenceIntegrityError(
-            f"unknown replay stage state: {state}"
+    @staticmethod
+    def _integrity_context(key: ReplayStageKey) -> IntegrityContext:
+        return IntegrityContext(
+            purpose="persistent-replay",
+            record_kind="stage-execution",
+            record_id=key.idempotency_key,
+            cycle_id=key.cycle_id,
         )
+
+    @staticmethod
+    def _integrity_payload(
+        key: ReplayStageKey,
+        *,
+        generation: int,
+        attempts: int,
+        result_json: str,
+        result_integrity: str,
+        updated_at: float,
+    ) -> dict[str, object]:
+        return {
+            "contract_version": 1,
+            "idempotency_key": key.idempotency_key,
+            "cycle_id": key.cycle_id,
+            "cycle_fingerprint": key.cycle_fingerprint,
+            "stage_name": key.stage_name,
+            "input_fingerprint": key.input_fingerprint,
+            "state": ReplayStageStatus.COMPLETED.value,
+            "generation": generation,
+            "attempts": attempts,
+            "result_json": result_json,
+            "result_integrity": result_integrity,
+            "updated_at": float(updated_at),
+        }
+
+    @staticmethod
+    def _metadata_json(metadata: IntegrityMetadata) -> str:
+        return json.dumps(
+            metadata.to_dict(), ensure_ascii=False, allow_nan=False,
+            sort_keys=True, separators=(",", ":"),
+        )
+
+    def _authenticate_row(
+        self,
+        key: ReplayStageKey,
+        *,
+        generation: int,
+        attempts: int,
+        result_json: str,
+        result_integrity: str,
+        updated_at: float,
+    ) -> str | None:
+        if self._integrity_mode is ReplayStageIntegrityMode.LEGACY_ONLY:
+            return None
+        provider = self._integrity_provider
+        if provider is None:
+            raise PersistentEvidenceIntegrityError(
+                "authenticated Stage mode has no integrity provider"
+            )
+        payload = self._integrity_payload(
+            key, generation=generation, attempts=attempts,
+            result_json=result_json, result_integrity=result_integrity,
+            updated_at=updated_at,
+        )
+        try:
+            metadata = provider.authenticate(self._integrity_context(key), payload)
+            if not isinstance(metadata, IntegrityMetadata):
+                raise TypeError("provider returned invalid IntegrityMetadata")
+            return self._metadata_json(metadata)
+        except Exception as exc:
+            raise PersistentEvidenceIntegrityError(
+                f"Stage HMAC authentication failed: {key.idempotency_key}"
+            ) from exc
+
+    def _verify_row_integrity(
+        self,
+        key: ReplayStageKey,
+        row: tuple[Any, ...],
+    ) -> None:
+        metadata_json = row[11]
+        if metadata_json is None:
+            if self._integrity_mode is ReplayStageIntegrityMode.HMAC_REQUIRED:
+                raise PersistentEvidenceIntegrityError(
+                    f"Stage HMAC metadata is required: {key.idempotency_key}"
+                )
+            return
+        provider = self._integrity_provider
+        if provider is None:
+            raise PersistentEvidenceIntegrityError(
+                "persisted Stage contains HMAC metadata but no verifier is configured"
+            )
+        try:
+            parsed = parse_integrity_json(metadata_json)
+            if not isinstance(parsed, Mapping):
+                raise TypeError("Stage integrity metadata must be a JSON object")
+            metadata = IntegrityMetadata.from_dict(parsed)
+            if self._metadata_json(metadata) != metadata_json:
+                raise ValueError("Stage integrity metadata is not canonical JSON")
+            payload = self._integrity_payload(
+                key,
+                generation=row[4],
+                attempts=row[5],
+                result_json=row[7],
+                result_integrity=row[8],
+                updated_at=float(row[10]),
+            )
+            valid = provider.verify(self._integrity_context(key), payload, metadata)
+            if type(valid) is not bool or not valid:
+                raise ValueError("Stage HMAC verification failed")
+        except Exception as exc:
+            raise PersistentEvidenceIntegrityError(
+                f"persisted Stage HMAC verification failed: {key.idempotency_key}"
+            ) from exc
+
+    def _read_row(self, key: ReplayStageKey) -> tuple[Any, ...] | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                self._SELECT_ROW, (key.idempotency_key,)
+            ).fetchone()
+        return cast(tuple[Any, ...] | None, row)
 
     def get(self, key: ReplayStageKey) -> ReplayStageExecution | None:
         if not isinstance(key, ReplayStageKey):
             raise TypeError("key must be ReplayStageKey")
-
-        with self._connection() as connection:
-            row = connection.execute(
-                "SELECT cycle_fingerprint, stage_name, input_fingerprint, "
-                "state, generation, attempts, owner_token, result_json, "
-                "result_integrity, cycle_id FROM sh3_replay_stage_executions "
-                "WHERE idempotency_key = ?",
-                (key.idempotency_key,),
-            ).fetchone()
-
+        row = self._read_row(key)
         if row is None:
             return None
-        return self._execution_from_row(key, row)
+        execution = self._execution_from_row(key, row)
+        if execution.status is ReplayStageStatus.COMPLETED:
+            self._verify_row_integrity(key, row)
+        return execution
+
+    def verify_all(self) -> int:
+        """Verify all completed Stage rows after the SQLite read connection closes."""
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT cycle_fingerprint, stage_name, input_fingerprint, state, "
+                "generation, attempts, owner_token, result_json, result_integrity, "
+                "cycle_id, updated_at, result_integrity_metadata, idempotency_key "
+                "FROM sh3_replay_stage_executions ORDER BY idempotency_key"
+            ).fetchall()
+        for row in rows:
+            key = ReplayStageKey.from_fingerprints(
+                row[9], row[0], row[1], row[2]
+            )
+            if row[12] != key.idempotency_key:
+                raise ReplayStageConflictError(
+                    f"replay stage idempotency key conflicts for {row[12]}"
+                )
+            execution = self._execution_from_row(key, row[:12])
+            if execution.status is ReplayStageStatus.COMPLETED:
+                self._verify_row_integrity(key, row[:12])
+        return len(rows)
 
     def begin(
         self,
@@ -1514,105 +1624,85 @@ class SQLiteReplayStageStore(_SQLiteDatabase):
             or generation < 1
         ):
             raise ValueError("generation must be a positive integer")
-
         current_time = SQLiteReplayClaimStore._now_timestamp(now)
+        completed_row: tuple[Any, ...] | None = None
         with self._connection() as connection:
             self._begin(connection)
             try:
                 self._validate_parent_owner(
-                    connection,
-                    key,
-                    owner_token,
-                    generation,
-                    current_time,
+                    connection, key, owner_token, generation, current_time
                 )
                 row = connection.execute(
-                    "SELECT cycle_fingerprint, stage_name, input_fingerprint, "
-                    "state, generation, attempts, owner_token, result_json, "
-                    "result_integrity, cycle_id FROM sh3_replay_stage_executions "
-                    "WHERE idempotency_key = ?",
-                    (key.idempotency_key,),
+                    self._SELECT_ROW, (key.idempotency_key,)
                 ).fetchone()
-
                 if row is None:
                     connection.execute(
                         "INSERT INTO sh3_replay_stage_executions "
-                        "(idempotency_key, cycle_id, cycle_fingerprint, "
-                        "stage_name, input_fingerprint, state, generation, "
-                        "attempts, owner_token, result_json, result_integrity, "
-                        "updated_at) "
+                        "(idempotency_key, cycle_id, cycle_fingerprint, stage_name, "
+                        "input_fingerprint, state, generation, attempts, owner_token, "
+                        "result_json, result_integrity, updated_at, "
+                        "result_integrity_metadata) "
                         "VALUES (?, ?, ?, ?, ?, 'claimed', ?, 1, ?, NULL, "
-                        "NULL, ?)",
+                        "NULL, ?, NULL)",
                         (
-                            key.idempotency_key,
-                            key.cycle_id,
-                            key.cycle_fingerprint,
-                            key.stage_name,
-                            key.input_fingerprint,
-                            generation,
-                            owner_token,
-                            current_time,
+                            key.idempotency_key, key.cycle_id, key.cycle_fingerprint,
+                            key.stage_name, key.input_fingerprint, generation,
+                            owner_token, current_time,
                         ),
                     )
                     self._commit(connection)
                     return ReplayStageExecution(
-                        key=key,
-                        status=ReplayStageStatus.CLAIMED,
-                        generation=generation,
-                        attempts=1,
-                        owner_token=owner_token,
+                        key=key, status=ReplayStageStatus.CLAIMED,
+                        generation=generation, attempts=1, owner_token=owner_token,
                     )
-
                 execution = self._execution_from_row(key, row)
                 if execution.status is ReplayStageStatus.COMPLETED:
                     self._commit(connection)
-                    return execution
-
-                if (
+                    completed_row = row
+                elif (
                     execution.generation == generation
                     and execution.owner_token == owner_token
                 ):
                     raise ReplayStageBusyError(
                         f"replay stage is already claimed: {key.idempotency_key}"
                     )
-
-                if execution.generation >= generation:
+                elif execution.generation >= generation:
                     raise ReplayClaimOwnershipError(
-                        f"replay stage generation is newer or conflicts: "
+                        "replay stage generation is newer or conflicts: "
                         f"{key.idempotency_key}"
                     )
-
-                next_attempts = execution.attempts + 1
-                cursor = connection.execute(
-                    "UPDATE sh3_replay_stage_executions "
-                    "SET generation = ?, attempts = ?, owner_token = ?, "
-                    "updated_at = ? WHERE idempotency_key = ? "
-                    "AND state = 'claimed' AND generation = ?",
-                    (
-                        generation,
-                        next_attempts,
-                        owner_token,
-                        current_time,
-                        key.idempotency_key,
-                        execution.generation,
-                    ),
-                )
-                if cursor.rowcount != 1:
-                    raise ReplayClaimOwnershipError(
-                        f"replay stage takeover was lost: {key.idempotency_key}"
+                else:
+                    next_attempts = execution.attempts + 1
+                    cursor = connection.execute(
+                        "UPDATE sh3_replay_stage_executions "
+                        "SET generation = ?, attempts = ?, owner_token = ?, "
+                        "updated_at = ?, "
+                        "result_integrity_metadata = NULL "
+                        "WHERE idempotency_key = ? AND state = 'claimed' "
+                        "AND generation = ?",
+                        (
+                            generation, next_attempts, owner_token, current_time,
+                            key.idempotency_key, execution.generation,
+                        ),
                     )
-
-                self._commit(connection)
-                return ReplayStageExecution(
-                    key=key,
-                    status=ReplayStageStatus.CLAIMED,
-                    generation=generation,
-                    attempts=next_attempts,
-                    owner_token=owner_token,
-                )
+                    if cursor.rowcount != 1:
+                        raise ReplayClaimOwnershipError(
+                            f"replay stage takeover was lost: {key.idempotency_key}"
+                        )
+                    self._commit(connection)
+                    return ReplayStageExecution(
+                        key=key, status=ReplayStageStatus.CLAIMED,
+                        generation=generation, attempts=next_attempts,
+                        owner_token=owner_token,
+                    )
             except Exception:
                 self._rollback(connection)
                 raise
+        if completed_row is None:
+            raise PersistentEvidenceIntegrityError("completed Stage row disappeared")
+        completed = self._execution_from_row(key, completed_row)
+        self._verify_row_integrity(key, completed_row)
+        return completed
 
     def complete(
         self,
@@ -1634,84 +1724,117 @@ class SQLiteReplayStageStore(_SQLiteDatabase):
             raise ValueError("generation must be a positive integer")
         if not isinstance(result, Mapping):
             raise TypeError("result must be a mapping")
-
         result_json = _canonical_json(result)
         result_integrity = _replay_stage_result_integrity(result_json)
         current_time = SQLiteReplayClaimStore._now_timestamp(now)
 
+        # Preflight snapshot is read and closed before invoking the external signer.
+        snapshot = self._read_row(key)
+        if snapshot is None:
+            raise ReplayClaimOwnershipError(
+                f"replay stage claim is missing: {key.idempotency_key}"
+            )
+        current = self._execution_from_row(key, snapshot)
+        if current.status is ReplayStageStatus.COMPLETED:
+            # Idempotent completion must retain parent-claim fencing. Validate
+            # before exposing conflicts and again after external HMAC verification.
+            validation_time = SQLiteReplayClaimStore._now_timestamp(now)
+            with self._connection() as connection:
+                self._validate_parent_owner(
+                    connection, key, owner_token, generation, validation_time
+                )
+            if snapshot[7] != result_json or snapshot[8] != result_integrity:
+                raise ReplayStageConflictError(
+                    f"completed replay stage result conflicts: {key.idempotency_key}"
+                )
+            self._verify_row_integrity(key, snapshot)
+            validation_time = SQLiteReplayClaimStore._now_timestamp(now)
+            with self._connection() as connection:
+                self._validate_parent_owner(
+                    connection, key, owner_token, generation, validation_time
+                )
+            return current
+        if current.generation != generation or current.owner_token != owner_token:
+            raise ReplayClaimOwnershipError(
+                f"replay stage ownership was lost: {key.idempotency_key}"
+            )
+
+        metadata_json = self._authenticate_row(
+            key,
+            generation=generation,
+            attempts=current.attempts,
+            result_json=result_json,
+            result_integrity=result_integrity,
+            updated_at=current_time,
+        )
+        # The external signer may block long enough for the parent lease to expire.
+        # Re-read wall-clock time after Provider I/O before accepting ownership.
+        validation_time = SQLiteReplayClaimStore._now_timestamp(now)
+        raced_completed_row: tuple[Any, ...] | None = None
         with self._connection() as connection:
             self._begin(connection)
             try:
                 self._validate_parent_owner(
-                    connection,
-                    key,
-                    owner_token,
-                    generation,
-                    current_time,
+                    connection, key, owner_token, generation, validation_time
                 )
                 row = connection.execute(
-                    "SELECT cycle_fingerprint, stage_name, input_fingerprint, "
-                    "state, generation, attempts, owner_token, result_json, "
-                    "result_integrity, cycle_id FROM sh3_replay_stage_executions "
-                    "WHERE idempotency_key = ?",
-                    (key.idempotency_key,),
+                    self._SELECT_ROW, (key.idempotency_key,)
                 ).fetchone()
-
                 if row is None:
                     raise ReplayClaimOwnershipError(
                         f"replay stage claim is missing: {key.idempotency_key}"
                     )
-
                 execution = self._execution_from_row(key, row)
                 if execution.status is ReplayStageStatus.COMPLETED:
-                    if (
-                        row[7] != result_json
-                        or row[8] != result_integrity
-                    ):
+                    if row[7] != result_json or row[8] != result_integrity:
                         raise ReplayStageConflictError(
-                            f"completed replay stage result conflicts: "
+                            "completed replay stage result conflicts: "
                             f"{key.idempotency_key}"
                         )
                     self._commit(connection)
-                    return execution
-
-                if (
-                    execution.generation != generation
-                    or execution.owner_token != owner_token
-                ):
-                    raise ReplayClaimOwnershipError(
-                        f"replay stage ownership was lost: {key.idempotency_key}"
+                    raced_completed_row = row
+                else:
+                    if (
+                        execution.generation != generation
+                        or execution.owner_token != owner_token
+                        or execution.attempts != current.attempts
+                        or row[10] != snapshot[10]
+                    ):
+                        raise ReplayClaimOwnershipError(
+                            "replay stage ownership changed during completion: "
+                            f"{key.idempotency_key}"
+                        )
+                    cursor = connection.execute(
+                        "UPDATE sh3_replay_stage_executions "
+                        "SET state = 'completed', owner_token = NULL, result_json = ?, "
+                        "result_integrity = ?, updated_at = ?, "
+                        "result_integrity_metadata = ? "
+                        "WHERE idempotency_key = ? AND state = 'claimed' "
+                        "AND generation = ? AND attempts = ? AND owner_token = ?",
+                        (
+                            result_json, result_integrity, current_time, metadata_json,
+                            key.idempotency_key, generation, current.attempts,
+                            owner_token,
+                        ),
                     )
-
-                cursor = connection.execute(
-                    "UPDATE sh3_replay_stage_executions "
-                    "SET state = 'completed', owner_token = NULL, "
-                    "result_json = ?, result_integrity = ?, updated_at = ? "
-                    "WHERE idempotency_key = ? AND state = 'claimed' "
-                    "AND generation = ? AND owner_token = ?",
-                    (
-                        result_json,
-                        result_integrity,
-                        current_time,
-                        key.idempotency_key,
-                        generation,
-                        owner_token,
-                    ),
-                )
-                if cursor.rowcount != 1:
-                    raise ReplayClaimOwnershipError(
-                        f"replay stage completion was fenced: {key.idempotency_key}"
+                    if cursor.rowcount != 1:
+                        raise ReplayClaimOwnershipError(
+                            f"replay stage completion was fenced: {key.idempotency_key}"
+                        )
+                    self._commit(connection)
+                    return ReplayStageExecution(
+                        key=key, status=ReplayStageStatus.COMPLETED,
+                        generation=generation, attempts=current.attempts,
+                        owner_token=None,
+                        result=_decode_replay_stage_result(result_json, result_integrity),
                     )
-
-                self._commit(connection)
-                return ReplayStageExecution(
-                    key=key,
-                    status=ReplayStageStatus.COMPLETED,
-                    generation=generation,
-                    attempts=execution.attempts,
-                    owner_token=None,
-                    result=result,
-                )
             except Exception:
                 self._rollback(connection)
                 raise
+        if raced_completed_row is None:
+            raise PersistentEvidenceIntegrityError(
+                "completed Stage race row disappeared"
+            )
+        raced = self._execution_from_row(key, raced_completed_row)
+        self._verify_row_integrity(key, raced_completed_row)
+        return raced

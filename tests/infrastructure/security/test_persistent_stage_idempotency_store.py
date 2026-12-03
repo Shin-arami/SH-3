@@ -363,6 +363,7 @@ def test_readiness_rejects_stage_table_without_parent_claim_foreign_key(
                 owner_token TEXT,
                 result_json TEXT,
                 result_integrity TEXT,
+                result_integrity_metadata TEXT,
                 updated_at REAL NOT NULL,
                 CHECK (
                     (state = 'claimed' AND owner_token IS NOT NULL

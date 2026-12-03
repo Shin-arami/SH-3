@@ -11,15 +11,18 @@ __all__ = [
     "UnsupportedPersistentSchemaVersionError",
     "apply_schema_v1",
     "apply_schema_v2",
+    "apply_schema_v3",
     "ensure_schema_for_store",
     "read_schema_version",
     "validate_schema_v1_objects",
     "validate_schema_v2_objects",
+    "validate_schema_v3_objects",
 ]
 
-CURRENT_SCHEMA_VERSION = 2
+CURRENT_SCHEMA_VERSION = 3
 _SCHEMA_VERSION_V1 = 1
 _SCHEMA_VERSION_V2 = 2
+_SCHEMA_VERSION_V3 = 3
 _SCHEMA_METADATA_TABLE = "sh3_schema_metadata"
 _SCHEMA_TABLES = frozenset(
     {
@@ -368,14 +371,116 @@ def apply_schema_v2(connection: sqlite3.Connection) -> None:
         raise
 
 
+
+def validate_schema_v3_objects(
+    connection: sqlite3.Connection,
+    *,
+    validate_indexes: bool = True,
+) -> None:
+    """Validate schema v2 plus nullable Stage result HMAC metadata."""
+    validate_schema_v1_objects(connection, validate_indexes=validate_indexes)
+    evidence_columns = {
+        str(row[1]): row
+        for row in connection.execute("PRAGMA table_info(sh3_evidence_records)")
+    }
+    evidence_metadata = evidence_columns.get("integrity_metadata")
+    if (
+        evidence_metadata is None
+        or str(evidence_metadata[2]).upper() != "TEXT"
+        or bool(evidence_metadata[3])
+        or int(evidence_metadata[5]) != 0
+    ):
+        raise PersistentSchemaError(
+            "version-3 database requires nullable TEXT Evidence integrity_metadata"
+        )
+    stage_columns = {
+        str(row[1]): row
+        for row in connection.execute("PRAGMA table_info(sh3_replay_stage_executions)")
+    }
+    stage_metadata = stage_columns.get("result_integrity_metadata")
+    if stage_metadata is None:
+        raise PersistentSchemaError(
+            "version-3 database is missing "
+            "sh3_replay_stage_executions.result_integrity_metadata"
+        )
+    if str(stage_metadata[2]).upper() != "TEXT":
+        raise PersistentSchemaError(
+            "sh3_replay_stage_executions.result_integrity_metadata "
+            "must use TEXT affinity"
+        )
+    if bool(stage_metadata[3]) or int(stage_metadata[5]) != 0:
+        raise PersistentSchemaError(
+            "sh3_replay_stage_executions.result_integrity_metadata must be "
+            "nullable and not a primary key"
+        )
+    if read_schema_version(connection) != _SCHEMA_VERSION_V3:
+        raise UnsupportedPersistentSchemaVersionError(
+            "version-3 object validation requires schema version 3"
+        )
+
+
+def apply_schema_v3(connection: sqlite3.Connection) -> None:
+    """Apply the ordered version-2 to version-3 Stage metadata migration."""
+    owns_transaction = not connection.in_transaction
+    if owns_transaction:
+        connection.execute("BEGIN IMMEDIATE")
+    try:
+        version = read_schema_version(connection)
+        if version == _SCHEMA_VERSION_V3:
+            validate_schema_v3_objects(connection)
+            if owns_transaction:
+                connection.execute("COMMIT")
+            return
+        if version != _SCHEMA_VERSION_V2:
+            raise UnsupportedPersistentSchemaVersionError(
+                f"schema v3 requires source version 2; found {version}"
+            )
+        columns = {
+            str(row[1])
+            for row in connection.execute(
+                "PRAGMA table_info(sh3_replay_stage_executions)"
+            )
+        }
+        if "result_integrity_metadata" in columns:
+            raise PersistentSchemaError(
+                "version-2 Stage table already contains result_integrity_metadata; "
+                "refusing ambiguous upgrade"
+            )
+        connection.execute(
+            "ALTER TABLE sh3_replay_stage_executions "
+            "ADD COLUMN result_integrity_metadata TEXT"
+        )
+        connection.execute(
+            "UPDATE sh3_schema_metadata SET schema_version = ?, "
+            "updated_at = CURRENT_TIMESTAMP "
+            "WHERE singleton = 1 AND schema_version = ?",
+            (_SCHEMA_VERSION_V3, _SCHEMA_VERSION_V2),
+        )
+        if connection.execute("SELECT changes()").fetchone()[0] != 1:
+            raise PersistentSchemaError(
+                "schema version update was not applied exactly once"
+            )
+        if read_schema_version(connection) != _SCHEMA_VERSION_V3:
+            raise UnsupportedPersistentSchemaVersionError(
+                "schema v3 version marker was not written"
+            )
+        validate_schema_v3_objects(connection)
+        if owns_transaction:
+            connection.execute("COMMIT")
+    except Exception:
+        if owns_transaction and connection.in_transaction:
+            connection.execute("ROLLBACK")
+        raise
+
+
 def ensure_schema_for_store(
     database_path: str | PathLike[str],
     *,
     timeout_seconds: float,
 ) -> None:
-    """Validate schema v2 or initialize a truly empty database to the current version.
+    """Validate schema v3 or initialize a truly empty database to the current version.
 
-    Existing version-0 and version-1 databases require the explicit migration command.
+    Existing version-0, version-1, and version-2 databases require explicit migration.
     """
     path = Path(database_path)
     existed_before = path.exists()
@@ -393,10 +498,10 @@ def ensure_schema_for_store(
         connection.execute("PRAGMA foreign_keys = ON")
         version = read_schema_version(connection)
         tables = _user_tables(connection)
-        if version == _SCHEMA_VERSION_V2:
-            validate_schema_v2_objects(connection)
+        if version == _SCHEMA_VERSION_V3:
+            validate_schema_v3_objects(connection)
             return
-        if version == _SCHEMA_VERSION_V1 or (version == 0 and tables):
+        if version in {_SCHEMA_VERSION_V1, _SCHEMA_VERSION_V2} or (version == 0 and tables):
             raise PersistentSchemaMigrationRequiredError(
                 f"existing database has schema version {version} and requires the "
                 "explicit persistent replay migration command; store constructors "
@@ -417,6 +522,7 @@ def ensure_schema_for_store(
         try:
             apply_schema_v1(connection)
             apply_schema_v2(connection)
+            apply_schema_v3(connection)
             connection.execute("COMMIT")
         except Exception:
             if connection.in_transaction:
