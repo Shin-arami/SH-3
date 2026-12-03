@@ -20,15 +20,18 @@ from infrastructure.security.persistent_schema import (
     PersistentSchemaError,
     apply_schema_v1,
     apply_schema_v2,
+    apply_schema_v3,
     read_schema_version,
     validate_schema_v1_objects,
     validate_schema_v2_objects,
+    validate_schema_v3_objects,
 )
 
 __all__ = [
     "PersistentReplayMigrationReport",
     "apply_schema_v1",
     "apply_schema_v2",
+    "apply_schema_v3",
     "main",
     "migrate_persistent_replay_database",
 ]
@@ -62,11 +65,10 @@ def migrate_persistent_replay_database(
     confirm_migration: bool = False,
     timeout_seconds: float = _DEFAULT_TIMEOUT_SECONDS,
 ) -> PersistentReplayMigrationReport:
-    """Back up and transactionally migrate schema 0->1->2 or 1->2.
+    """Back up and transactionally migrate schema 0->1->2->3, 1->2->3, or 2->3.
 
-    A version-0 database receives ordered migrations 0001 and 0002. A version-1
-    database receives migration 0002 only. A verified backup is published
-    before DDL, and PRAGMA user_version is preserved unchanged.
+    A verified backup is published before DDL, and PRAGMA user_version is preserved.
+    Existing rows are not re-signed during schema migration.
     """
     if not isinstance(confirm_migration, bool):
         raise TypeError("confirm_migration must be bool")
@@ -104,7 +106,7 @@ def migrate_persistent_replay_database(
                 already_current=True,
                 readiness=readiness,
             )
-        if source_version not in {0, 1}:
+        if source_version not in {0, 1, 2}:
             raise PersistentReplayReadinessError(
                 f"database schema version {source_version} has no supported migration path"
             )
@@ -124,9 +126,13 @@ def migrate_persistent_replay_database(
             apply_schema_v1(connection)
             validate_schema_v1_objects(connection)
             applied.append("0001_complete_replay_schema")
-        apply_schema_v2(connection)
-        validate_schema_v2_objects(connection)
-        applied.append("0002_evidence_hmac_metadata")
+        if source_version <= 1:
+            apply_schema_v2(connection)
+            validate_schema_v2_objects(connection)
+            applied.append("0002_evidence_hmac_metadata")
+        apply_schema_v3(connection)
+        validate_schema_v3_objects(connection)
+        applied.append("0003_stage_hmac_metadata")
         connection.execute("COMMIT")
     except Exception:
         if connection.in_transaction:
@@ -150,7 +156,7 @@ def migrate_persistent_replay_database(
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Back up and migrate a supported schema-version-0 or schema-version-1 SH-3 database."
+            "Back up and migrate a supported schema-version-0, -1, or -2 SH-3 database."
         )
     )
     parser.add_argument("--database", type=Path, required=True)

@@ -23,6 +23,7 @@ from .integrity import (
     canonicalize_integrity_envelope,
     parse_integrity_json,
 )
+from .replay_stage_integrity import ReplayStageIntegrityMode
 
 __all__ = [
     "CANONICALIZATION_VERSION",
@@ -43,6 +44,7 @@ __all__ = [
     "IntegrityMetadata",
     "IntegrityProvider",
     "IntegrityProviderError",
+    "ReplayStageIntegrityMode",
     "canonicalize_integrity_envelope",
     "parse_integrity_json",
 ]

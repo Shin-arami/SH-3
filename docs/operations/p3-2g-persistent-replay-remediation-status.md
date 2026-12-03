@@ -1,6 +1,6 @@
 # P3-2G — Persistent Replay Remediation Status
 
-- **Status date:** 2026-11-30 (JST)
+- **Status date:** 2026-12-03 (JST)
 - **Repository:** `Shin-arami/SH-3`
 - **Target branch:** `v2.2-development`
 - **G-D1 merge PR:** https://github.com/Shin-arami/SH-3/pull/5
@@ -21,7 +21,7 @@ This status record does not replace the original audit evidence or imply that al
 | G-01 — Branch protection and automated CI/Security | P0 | **CLOSED** | `v2.2-development` reports protected=true; required checks are `CI Required Checks` and `Security Required Checks`. CI/Security workflows include the active branch, Linux/Windows Python 3.12, and immutable Action SHAs. PR #2 produced green CI/Security and platform checks. |
 | G-02 — Durable Action compatibility fingerprinting | P0 | **CLOSED** | PR #1 merged at `b3950db252acc1c7a379100795309cf3d754c8c2`. Persisted Action Plan v2 binds Action name, contract ID, implementation version, rollback version, and replay policy; mismatches fail closed. See `p3-2g-g-b-action-contract-compatibility.md`. |
 | G-03 — Database schema lifecycle | P1 | **CLOSED** | PR #2 merged at `53ed58bb813066b9b3b1bbff80dd6329c90d2336`. Dedicated `sh3_schema_metadata.schema_version`, explicit 0→1 migration, verified pre-migration backup, transactional DDL, fail-closed Runtime readiness, and explicit version-0 restore-then-migrate regression test are merged. |
-| G-04 — Database-writer authenticity | P1 | **OPEN — G-D1/G-D2 merged; G-D3A Evidence integration in progress** | PR #5 merged G-D1's authenticated-envelope core and PR #6 merged G-D2's SDK-neutral external HMAC service adapter. G-D3A adds an Evidence-only persistence integration candidate on a separate feature branch: schema v2 metadata, externally injected integrity mode/provider, and provider calls outside SQLite write transactions. The candidate is not yet merged or production-enabled. Stage, Operation, Action Plan, Claim/Lease/Ownership, workload identity, real keys, and external completeness/rollback protection remain pending; G-04 remains OPEN. |
+| G-04 — Database-writer authenticity | P1 | **OPEN — G-D1/G-D2 merged; G-D3A Evidence merged; G-D3B Stage integration in progress** | PR #5 merged G-D1 and PR #6 merged G-D2. G-D3A Evidence HMAC integration was merged in PR #8 at `4240040d9c72fe69451714e2d119b9d96f4732b1`. G-D3B now prepares Stage Execution result HMAC with schema v3 and an independently injected provider; it is not yet merged or production-enabled. Operation, Action Plan, Claim/Lease/Ownership, workload identity, real keys, and external completeness/rollback protection remain pending; G-04 remains OPEN. |
 | G-05 — Retention and coordinated pruning | P1 | **OPEN** | Define retention classes, coordinated archive/prune invariants, maintenance locking, audit trail, and scale benchmarks. |
 | G-06 — Ignore rules for database artifacts | P1 | **OPEN** | `.gitignore` still lacks explicit database, SQLite sidecar, backup, snapshot, and local `var/` exclusions; add repository artifact guard. |
 | G-07 — Security reporting policy | P2 | **OPEN** | Add a real `SECURITY.md` and verify the private reporting channel before publishing contact instructions. |
@@ -37,7 +37,7 @@ This status record does not replace the original audit evidence or imply that al
 - **Selected design:** Option B — authenticated persistent records using HMAC-SHA-256.
 - **In-scope attacker:** an actor able to read and modify the SQLite database and its local artifacts, including changing records and recomputing unkeyed SHA-256 digests, but unable to obtain HMAC keys or invoke authorized signing operations.
 - **Explicit limitation:** HMAC authenticates protected record content and bound identity. It does not alone prove database freshness/completeness or detect deletion, truncation, replay of a previously valid snapshot, or rollback. Those guarantees require a separate external monotonic checkpoint or append-only trust anchor, or an explicitly approved risk exception.
-- **Implementation status:** G-D1 is merged in PR #5 and G-D2 is merged in PR #6. G-D3A's Evidence-only persistence integration is being prepared on a separate feature branch with explicit schema v2 migration and provider injection. It does not authorize production key provisioning, real key rotation, historical re-signing, or production database migration. Stage/Operation/Action Plan/Claim/Lease/Ownership integration and workload identity controls remain pending.
+- **Implementation status:** G-D1 is merged in PR #5, G-D2 in PR #6, and G-D3A Evidence HMAC integration in PR #8 (merge commit `4240040d9c72fe69451714e2d119b9d96f4732b1`). G-D3B is the next Stage Execution HMAC candidate and introduces schema v3 metadata with explicit migration. It does not authorize production key provisioning, real key rotation, historical re-signing, or production database migration. Operation/Action Plan/Claim/Lease/Ownership integration and workload identity controls remain pending.
 
 ### G-D1 merged implementation evidence
 
@@ -76,7 +76,7 @@ This status record does not replace the original audit evidence or imply that al
 
 ## 5. Updated execution priority
 
-1. **G-D — G-04 Integrity trust boundary.** G-D1 and G-D2 are merged. G-D3A begins Evidence persistence integration with explicit schema v2 migration and injected provider policy. Next integrate Stage, Operation, Action Plan, and Claim/Lease/Ownership; define legacy-read, backup/restore, key custody, workload authorization, and independent rollback/completeness controls. Keep G-04 OPEN until every in-scope path and operational requirement is implemented and reviewed.
+1. **G-D — G-04 Integrity trust boundary.** G-D1/G-D2 and G-D3A Evidence integration are merged. G-D3B prepares Stage Execution HMAC and schema v3 migration. Next integrate Operation, Action Plan, and Claim/Lease/Ownership; define backup/restore, key custody, workload authorization, and independent rollback/completeness controls. Keep G-04 OPEN until every in-scope path and operational requirement is implemented and reviewed.
 2. **G-E — G-05/G-06/G-08 Retention, storage hygiene, tenancy.** Resolve the tenancy invariant before implementing coordinated retention across tenant-scoped rows.
 3. **G-F — G-09/G-10 Crash and notification semantics.** Preserve the current best-effort event contract unless a durable delivery requirement is formally accepted.
 4. **G-G — G-07/G-12/G-13 Production operations and backend acceptance.** These require verified reporting ownership and deployment/backend evidence, not only unit tests.

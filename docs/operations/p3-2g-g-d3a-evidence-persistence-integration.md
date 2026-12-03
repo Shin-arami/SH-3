@@ -4,7 +4,7 @@
 - **Target branch:** `v2.2-development`
 - **Scope:** SQLite Evidence records only
 - **Prerequisite:** G-D1 / PR #5 and G-D2 / PR #6 merged
-- **Status:** Implementation candidate; no production key or migration is authorized
+- **Status:** Merged in PR #8 to `v2.2-development` on 2026-12-03; no production key or migration is authorized
 
 ## 1. Schema v2
 

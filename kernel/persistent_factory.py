@@ -12,6 +12,7 @@ from infrastructure.security.persistent_replay_runtime import (
     PersistentReplayStores,
     create_persistent_replay_stores,
 )
+from infrastructure.security.replay_stage_integrity import ReplayStageIntegrityMode
 from kernel.core import SH3Kernel
 
 __all__ = [
@@ -50,6 +51,10 @@ def create_persistent_sh3_kernel(
     environ: Mapping[str, str] | None = None,
     evidence_integrity_mode: EvidenceIntegrityMode = EvidenceIntegrityMode.LEGACY_ONLY,
     integrity_provider: IntegrityProvider | None = None,
+    stage_integrity_mode: ReplayStageIntegrityMode = (
+        ReplayStageIntegrityMode.LEGACY_ONLY
+    ),
+    stage_integrity_provider: IntegrityProvider | None = None,
 ) -> PersistentKernelRuntime:
     """Create a kernel whose evidence and replay claims share one SQLite DB.
 
@@ -66,6 +71,8 @@ def create_persistent_sh3_kernel(
         environ=environ,
         evidence_integrity_mode=evidence_integrity_mode,
         integrity_provider=integrity_provider,
+        stage_integrity_mode=stage_integrity_mode,
+        stage_integrity_provider=stage_integrity_provider,
     )
     kernel = SH3Kernel(
         event_publisher=event_publisher,
