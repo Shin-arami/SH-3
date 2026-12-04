@@ -5,7 +5,7 @@
 - **Feature branch:** `feat/p3-2g-g-d3b-stage-hmac-integration`
 - **Baseline:** `4240040d9c72fe69451714e2d119b9d96f4732b1`
 - **Scope:** completed rows in `sh3_replay_stage_executions` only
-- **Status:** implementation candidate; production key provisioning and database migration are not authorized
+- **Status:** merged in PR #9 on 2026-12-03; merge commit `f0f5e1912a9ce3916122aff830cf9f69d87e2d1d`; production key provisioning and production database migration remain unauthorized
 
 ## 1. Schema v3 and migration
 
@@ -49,14 +49,19 @@ close SQLite connections before invoking the external provider. Structural
 `check_database()` validates metadata shape and legacy digest only; Runtime
 performs `replay_stage_store.verify_all()` after structural readiness.
 
-## 5. Verification required before merge
+## 5. Merged verification evidence
 
-Run targeted Stage idempotency/HMAC, schema migration, readiness, Runtime, and
-full-suite tests; Ruff and Mypy; inspect diffs for historical v1 DDL changes,
-transaction/provider boundaries, row-field preservation, and accidental scope
-expansion. Confirm backup preservation, v2→v3 and 0/1→3 paths, rollback behavior,
-`PRAGMA user_version`, metadata-deletion downgrade rejection, recomputed-SHA
-tampering, key rotation, provider failure, and concurrent completion races.
+Local verification on final feature commit `cbf2dfe5ea2bc20c9500ba1739e2550fc56b6b41`:
+
+- Focused Stage HMAC tests: 14 passed.
+- Ruff: all checks passed.
+- Mypy: no issues in 431 source files.
+- Full pytest: 1,503 passed.
+- `git diff --check`: no whitespace errors; only Git LF-to-CRLF informational warnings.
+
+GitHub Actions on the PR head: SH-3 CI #28 and SH-3 Security #43 succeeded.
+GitHub Actions on merge commit `f0f5e1912a9ce3916122aff830cf9f69d87e2d1d`: SH-3 CI #29 and SH-3 Security #44 succeeded.
+PR #9 was merged into `v2.2-development`; the local branch was fast-forwarded to the merge commit with a clean worktree.
 
 ## 6. Non-goals
 
