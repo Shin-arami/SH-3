@@ -8,6 +8,11 @@ from pathlib import Path
 import pytest
 
 from infrastructure.security import EvidenceRecord
+from infrastructure.security.persistent_operation_store import (
+    ReplayOperationKey,
+    ReplayOperationKind,
+    SQLiteReplayOperationStore,
+)
 from infrastructure.security.persistent_replay_ops import (
     PersistentReplayReadinessError,
     backup_database,
@@ -16,8 +21,10 @@ from infrastructure.security.persistent_replay_ops import (
 )
 from infrastructure.security.persistent_store import (
     PersistentEvidenceIntegrityError,
+    ReplayStageKey,
     SQLiteEvidenceStore,
     SQLiteReplayClaimStore,
+    SQLiteReplayStageStore,
 )
 
 
@@ -42,6 +49,51 @@ def _seed_database(database: Path) -> None:
         "sha256:ops-check",
         lease_seconds=1.0,
         now=old_time,
+    )
+
+
+def _seed_operation_database(
+    database: Path,
+) -> tuple[SQLiteReplayOperationStore, ReplayOperationKey, str, int, datetime, str]:
+    SQLiteEvidenceStore(database)
+    claims = SQLiteReplayClaimStore(database)
+    stages = SQLiteReplayStageStore(database)
+    operations = SQLiteReplayOperationStore(database)
+    now = datetime.now(UTC)
+    cycle_id = "learning-cycle:operation-metadata-readiness"
+    cycle_fingerprint = "sha256:operation-metadata-readiness"
+    claim = claims.claim(
+        cycle_id,
+        cycle_fingerprint,
+        lease_seconds=600.0,
+        now=now,
+    )
+    assert claim.owner_token is not None
+    stage_key = ReplayStageKey.create(
+        cycle_id,
+        cycle_fingerprint,
+        "optimizer.operation-metadata-readiness",
+        {"test": "integrity-metadata-readiness"},
+    )
+    stages.begin(stage_key, claim.owner_token, claim.generation, now=now)
+    operation_key = ReplayOperationKey.create(
+        idempotency_key="operation:integrity-metadata-readiness",
+        tenant_id="tenant:integrity-metadata-readiness",
+        cycle_id=cycle_id,
+        cycle_fingerprint=cycle_fingerprint,
+        parent_stage_key=stage_key.idempotency_key,
+        operation_kind=ReplayOperationKind.ACTION,
+        operation_name="integrity-metadata-readiness",
+        ordinal=0,
+        input_payload={"value": "test"},
+    )
+    return (
+        operations,
+        operation_key,
+        claim.owner_token,
+        claim.generation,
+        now,
+        stage_key.idempotency_key,
     )
 
 
@@ -182,4 +234,92 @@ def test_check_rejects_inconsistent_claim_ownership_state(tmp_path: Path) -> Non
         )
 
     with pytest.raises(PersistentReplayReadinessError, match="no owner token"):
+        check_database(database)
+def test_check_rejects_integrity_metadata_on_claimed_operation(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "claimed-operation-metadata.sqlite3"
+    operations, key, owner_token, generation, now, _ = _seed_operation_database(
+        database
+    )
+    operations.begin(key, owner_token, generation, now=now)
+
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "UPDATE sh3_replay_operations SET result_integrity_metadata = ? "
+            "WHERE tenant_scope = ? AND idempotency_key = ?",
+            ("{}", key.tenant_scope, key.idempotency_key),
+        )
+
+    with pytest.raises(PersistentReplayReadinessError, match="replay operation"):
+        check_database(database)
+
+
+def test_check_rejects_malformed_completed_operation_integrity_metadata(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "completed-operation-metadata.sqlite3"
+    operations, key, owner_token, generation, now, _ = _seed_operation_database(
+        database
+    )
+    operations.begin(key, owner_token, generation, now=now)
+    operations.complete(
+        key,
+        owner_token,
+        generation,
+        {"completed": True},
+        now=now,
+    )
+
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "UPDATE sh3_replay_operations SET result_integrity_metadata = ? "
+            "WHERE tenant_scope = ? AND idempotency_key = ?",
+            ("{}", key.tenant_scope, key.idempotency_key),
+        )
+
+    with pytest.raises(PersistentReplayReadinessError, match="replay operation"):
+        check_database(database)
+
+
+def test_check_rejects_malformed_action_plan_integrity_metadata(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "action-plan-metadata.sqlite3"
+    operations, _, owner_token, generation, now, parent_stage_key = (
+        _seed_operation_database(database)
+    )
+    cycle_id = "learning-cycle:operation-metadata-readiness"
+    cycle_fingerprint = "sha256:operation-metadata-readiness"
+    tenant_id = "tenant:integrity-metadata-readiness"
+    actions = ("integrity-metadata-readiness",)
+    contracts = (
+        {
+            "name": "integrity-metadata-readiness",
+            "contract_id": "contract:integrity-metadata-readiness",
+            "implementation_version": "1.0.0",
+            "rollback_version": "1.0.0",
+            "replay_policy": "reuse_result",
+        },
+    )
+    operations.get_or_create_action_plan(
+        tenant_id=tenant_id,
+        cycle_id=cycle_id,
+        cycle_fingerprint=cycle_fingerprint,
+        parent_stage_key=parent_stage_key,
+        owner_token=owner_token,
+        generation=generation,
+        actions=actions,
+        action_contracts=contracts,
+        now=now,
+    )
+
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "UPDATE sh3_replay_operation_plans SET actions_integrity_metadata = ? "
+            "WHERE tenant_scope = ? AND parent_stage_key = ?",
+            ("{}", tenant_id, parent_stage_key),
+        )
+
+    with pytest.raises(PersistentReplayReadinessError, match="replay operation plan"):
         check_database(database)

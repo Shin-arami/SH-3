@@ -69,7 +69,8 @@ def migrate_persistent_replay_database(
     confirm_migration: bool = False,
     timeout_seconds: float = _DEFAULT_TIMEOUT_SECONDS,
 ) -> PersistentReplayMigrationReport:
-    """Back up and transactionally migrate schema 0->1->2->3, 1->2->3, or 2->3.
+    """Back up and transactionally migrate schema 0->1->2->3->4, 1->2->3->4,
+    2->3->4, or 3->4.
 
     A verified backup is published before DDL, and PRAGMA user_version is preserved.
     Existing rows are not re-signed during schema migration.
@@ -167,7 +168,7 @@ def migrate_persistent_replay_database(
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Back up and migrate a supported schema-version-0, -1, or -2 SH-3 database."
+            "Back up and migrate a supported schema-version-0 through -3 SH-3 database."
         )
     )
     parser.add_argument("--database", type=Path, required=True)

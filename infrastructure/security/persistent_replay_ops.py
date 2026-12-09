@@ -805,17 +805,53 @@ def _require_replay_operation_plan_parent_foreign_keys(
         )
 
 
+def _validate_integrity_metadata_json(
+    metadata_json: object,
+    *,
+    record_kind: str,
+) -> None:
+    if metadata_json is None:
+        return
+    if not isinstance(metadata_json, str):
+        raise ValueError(f"{record_kind} integrity metadata must be text")
+    metadata = parse_integrity_json(metadata_json)
+    if not isinstance(metadata, Mapping):
+        raise ValueError(f"{record_kind} integrity metadata must be an object")
+    parsed_metadata = IntegrityMetadata.from_dict(metadata)
+    canonical_metadata = json.dumps(
+        parsed_metadata.to_dict(),
+        ensure_ascii=False,
+        allow_nan=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    if canonical_metadata != metadata_json:
+        raise ValueError(f"{record_kind} integrity metadata is not canonical JSON")
+
+
 def _validate_replay_operation_plan_rows(
     connection: sqlite3.Connection,
+    *,
+    schema_version: int,
 ) -> int:
+    has_integrity_metadata = schema_version >= 4
+    selected = (
+        "tenant_scope, parent_stage_key, cycle_id, cycle_fingerprint, "
+        "plan_version, actions_json, actions_integrity, generation, owner_token, updated_at"
+        + (", actions_integrity_metadata" if has_integrity_metadata else "")
+    )
     rows = connection.execute(
-        "SELECT tenant_scope, parent_stage_key, cycle_id, cycle_fingerprint, "
-        "plan_version, actions_json, actions_integrity, generation, owner_token, updated_at "
-        "FROM sh3_replay_operation_plans ORDER BY tenant_scope, parent_stage_key"
+        f"SELECT {selected} FROM sh3_replay_operation_plans "
+        "ORDER BY tenant_scope, parent_stage_key"
     ).fetchall()
     count = 0
     for row in rows:
         try:
+            metadata_json = (
+                row["actions_integrity_metadata"]
+                if has_integrity_metadata
+                else None
+            )
             if not isinstance(row[0], str):
                 raise ValueError("operation plan tenant scope is invalid")
             for name, value in (
@@ -844,6 +880,10 @@ def _validate_replay_operation_plan_rows(
             ):
                 raise ValueError("operation plan update timestamp is invalid")
             _decode_replay_operation_plan(row[5], row[6])
+            _validate_integrity_metadata_json(
+                metadata_json,
+                record_kind="replay operation plan",
+            )
             parent_claim = connection.execute(
                 "SELECT fingerprint, state, generation, owner_token "
                 "FROM sh3_replay_claims WHERE cycle_id = ?",
@@ -920,17 +960,31 @@ def _require_replay_operation_parent_foreign_keys(
         )
 
 
-def _validate_replay_operation_rows(connection: sqlite3.Connection) -> int:
-    rows = connection.execute(
-        "SELECT tenant_scope, idempotency_key, cycle_id, cycle_fingerprint, "
+def _validate_replay_operation_rows(
+    connection: sqlite3.Connection,
+    *,
+    schema_version: int,
+) -> int:
+    has_integrity_metadata = schema_version >= 4
+    selected = (
+        "tenant_scope, idempotency_key, cycle_id, cycle_fingerprint, "
         "parent_stage_key, operation_kind, operation_name, ordinal, "
         "parent_operation_key, input_fingerprint, state, generation, attempts, "
-        "owner_token, result_json, result_integrity, updated_at "
-        "FROM sh3_replay_operations ORDER BY tenant_scope, idempotency_key"
+        "owner_token, result_json, result_integrity, updated_at"
+        + (", result_integrity_metadata" if has_integrity_metadata else "")
+    )
+    rows = connection.execute(
+        f"SELECT {selected} FROM sh3_replay_operations "
+        "ORDER BY tenant_scope, idempotency_key"
     ).fetchall()
     count = 0
     for row in rows:
         try:
+            metadata_json = (
+                row["result_integrity_metadata"]
+                if has_integrity_metadata
+                else None
+            )
             tenant_scope = row["tenant_scope"]
             if not isinstance(tenant_scope, str):
                 raise ValueError("operation tenant scope is invalid")
@@ -1055,8 +1109,9 @@ def _validate_replay_operation_rows(connection: sqlite3.Connection) -> int:
                     or not owner_token.strip()
                     or result_json is not None
                     or result_integrity is not None
+                    or metadata_json is not None
                 ):
-                    raise ValueError("claimed operation state is inconsistent")
+                    raise ValueError("claimed operation state or integrity metadata is inconsistent")
             elif state == ReplayOperationStatus.COMPLETED.value:
                 if (
                     owner_token is not None
@@ -1065,6 +1120,10 @@ def _validate_replay_operation_rows(connection: sqlite3.Connection) -> int:
                 ):
                     raise ValueError("completed operation state is inconsistent")
                 _decode_replay_operation_result(result_json, result_integrity)
+                _validate_integrity_metadata_json(
+                    metadata_json,
+                    record_kind="replay operation result",
+                )
             else:
                 raise ValueError("operation state is unknown")
         except Exception as exc:
@@ -1350,13 +1409,19 @@ def check_database(
                     _require_replay_operation_schema(connection)
                     _require_replay_operation_parent_foreign_keys(connection)
                     replay_operation_execution_count = (
-                        _validate_replay_operation_rows(connection)
+                        _validate_replay_operation_rows(
+                            connection,
+                            schema_version=schema_version,
+                        )
                     )
                 if _OPERATION_PLAN_TABLE in tables:
                     _require_replay_operation_plan_schema(connection)
                     _require_replay_operation_plan_parent_foreign_keys(connection)
                     replay_operation_plan_count = (
-                        _validate_replay_operation_plan_rows(connection)
+                        _validate_replay_operation_plan_rows(
+                            connection,
+                            schema_version=schema_version,
+                        )
                     )
                 journal_row = connection.execute("PRAGMA journal_mode").fetchone()
                 journal_mode = str(journal_row[0]).lower() if journal_row else "unknown"
@@ -1872,7 +1937,7 @@ def _parser() -> argparse.ArgumentParser:
         "--allow-legacy-schema",
         action="store_true",
         help=(
-            "explicitly restore a verified schema-0 or schema-1 backup; "
+            "explicitly restore a verified schema-0 through schema-3 backup; "
             "the result remains unavailable to Runtime until migrated"
         ),
     )

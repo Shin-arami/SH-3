@@ -641,9 +641,9 @@ def ensure_schema_for_store(
     *,
     timeout_seconds: float,
 ) -> None:
-    """Validate schema v3 or initialize a truly empty database to the current version.
+    """Validate schema v4 or initialize a truly empty database to the current version.
 
-    Existing version-0, version-1, and version-2 databases require explicit migration.
+    Existing version-0 through version-3 databases require explicit migration.
     """
     path = Path(database_path)
     existed_before = path.exists()

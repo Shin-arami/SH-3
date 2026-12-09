@@ -84,6 +84,23 @@ def _legacy_database(path: Path) -> tuple[str, str]:
     return record.evidence_id, record.integrity
 
 
+def _schema_v3_database(path: Path) -> tuple[str, str]:
+    evidence_id, integrity = _legacy_database(path)
+    from infrastructure.security.persistent_schema import (
+        apply_schema_v1,
+        apply_schema_v2,
+        apply_schema_v3,
+    )
+
+    with sqlite3.connect(path, isolation_level=None) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        apply_schema_v1(connection)
+        apply_schema_v2(connection)
+        apply_schema_v3(connection)
+        connection.execute("COMMIT")
+    return evidence_id, integrity
+
+
 def _schema_version(path: Path) -> int:
     from infrastructure.security.persistent_schema import read_schema_version
 
@@ -511,3 +528,105 @@ def test_schema_v1_backup_can_be_explicitly_restored_and_migrated_to_v2(
     assert row[0] == record_json_before
     assert row[1] == integrity
     assert row[2] is None
+def test_migration_3_to_4_adds_nullable_operation_metadata_and_preserves_backup(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "version-three.sqlite3"
+    backup = tmp_path / "version-three-backup.sqlite3"
+    evidence_id, integrity = _schema_v3_database(database)
+    with sqlite3.connect(database) as connection:
+        record_json_before = connection.execute(
+            "SELECT record_json FROM sh3_evidence_records WHERE evidence_id = ?",
+            (evidence_id,),
+        ).fetchone()[0]
+        user_version_before = connection.execute("PRAGMA user_version").fetchone()[0]
+
+    report = migrate_persistent_replay_database(
+        database,
+        backup,
+        confirm_migration=True,
+    )
+
+    assert report.source_schema_version == 3
+    assert report.target_schema_version == 4
+    assert report.applied_migrations == ("0004_operation_plan_hmac_metadata",)
+    assert report.backup_path == backup.resolve()
+    assert _schema_version(backup) == 3
+    assert _schema_version(database) == 4
+    with sqlite3.connect(database) as connection:
+        operation_column = next(
+            row
+            for row in connection.execute(
+                "PRAGMA table_info(sh3_replay_operations)"
+            )
+            if row[1] == "result_integrity_metadata"
+        )
+        plan_column = next(
+            row
+            for row in connection.execute(
+                "PRAGMA table_info(sh3_replay_operation_plans)"
+            )
+            if row[1] == "actions_integrity_metadata"
+        )
+        migrated_evidence = connection.execute(
+            "SELECT record_json, integrity, integrity_metadata "
+            "FROM sh3_evidence_records WHERE evidence_id = ?",
+            (evidence_id,),
+        ).fetchone()
+        user_version_after = connection.execute("PRAGMA user_version").fetchone()[0]
+
+    assert operation_column[2].upper() == "TEXT"
+    assert operation_column[3] == 0
+    assert plan_column[2].upper() == "TEXT"
+    assert plan_column[3] == 0
+    assert migrated_evidence == (record_json_before, integrity, None)
+    assert user_version_after == user_version_before == 115000
+    with sqlite3.connect(backup) as connection:
+        backup_user_version = connection.execute("PRAGMA user_version").fetchone()[0]
+    assert backup_user_version == 115000
+
+
+def test_migration_3_to_4_failure_rolls_back_both_columns_and_version(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from infrastructure.security import persistent_replay_migrate as migration_module
+
+    database = tmp_path / "version-three-failure.sqlite3"
+    backup = tmp_path / "version-three-failure-backup.sqlite3"
+    _schema_v3_database(database)
+    original_apply = migration_module.apply_schema_v4
+
+    def fail_after_ddl(connection: sqlite3.Connection) -> None:
+        original_apply(connection)
+        raise RuntimeError("injected schema-v4 migration failure")
+
+    monkeypatch.setattr(migration_module, "apply_schema_v4", fail_after_ddl)
+    with pytest.raises(RuntimeError, match="injected schema-v4 migration failure"):
+        migrate_persistent_replay_database(
+            database,
+            backup,
+            confirm_migration=True,
+        )
+
+    assert backup.is_file()
+    assert _schema_version(backup) == 3
+    assert _schema_version(database) == 3
+    with sqlite3.connect(database) as connection:
+        operation_columns = {
+            str(row[1])
+            for row in connection.execute(
+                "PRAGMA table_info(sh3_replay_operations)"
+            )
+        }
+        plan_columns = {
+            str(row[1])
+            for row in connection.execute(
+                "PRAGMA table_info(sh3_replay_operation_plans)"
+            )
+        }
+        user_version = connection.execute("PRAGMA user_version").fetchone()[0]
+
+    assert "result_integrity_metadata" not in operation_columns
+    assert "actions_integrity_metadata" not in plan_columns
+    assert user_version == 115000
