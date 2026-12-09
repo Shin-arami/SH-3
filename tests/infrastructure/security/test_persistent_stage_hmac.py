@@ -473,8 +473,10 @@ def test_v2_to_v3_migration_preserves_completed_stage_and_user_version(
         database, backup, confirm_migration=True
     )
     assert report.source_schema_version == 2
-    assert report.target_schema_version == 3
-    assert report.applied_migrations == ("0003_stage_hmac_metadata",)
+    assert report.target_schema_version == 4
+    assert report.applied_migrations == (
+        "0003_stage_hmac_metadata", "0004_operation_plan_hmac_metadata"
+    )
     with sqlite3.connect(database) as migrated:
         migrated_row = migrated.execute(
             "SELECT idempotency_key, cycle_id, cycle_fingerprint, stage_name, "

@@ -12,17 +12,20 @@ __all__ = [
     "apply_schema_v1",
     "apply_schema_v2",
     "apply_schema_v3",
+    "apply_schema_v4",
     "ensure_schema_for_store",
     "read_schema_version",
     "validate_schema_v1_objects",
     "validate_schema_v2_objects",
     "validate_schema_v3_objects",
+    "validate_schema_v4_objects",
 ]
 
-CURRENT_SCHEMA_VERSION = 3
+CURRENT_SCHEMA_VERSION = 4
 _SCHEMA_VERSION_V1 = 1
 _SCHEMA_VERSION_V2 = 2
 _SCHEMA_VERSION_V3 = 3
+_SCHEMA_VERSION_V4 = 4
 _SCHEMA_METADATA_TABLE = "sh3_schema_metadata"
 _SCHEMA_TABLES = frozenset(
     {
@@ -419,6 +422,78 @@ def validate_schema_v3_objects(
         )
 
 
+def _validate_nullable_text_column(
+    connection: sqlite3.Connection,
+    *,
+    table_name: str,
+    column_name: str,
+) -> None:
+    columns = {
+        str(row[1]): row
+        for row in connection.execute(
+            f"PRAGMA table_info({table_name})"
+        )
+    }
+    column = columns.get(column_name)
+
+    if column is None:
+        raise PersistentSchemaError(
+            f"version-4 database is missing "
+            f"{table_name}.{column_name}"
+        )
+
+    if (
+        str(column[2]).upper() != "TEXT"
+        or bool(column[3])
+        or int(column[5]) != 0
+    ):
+        raise PersistentSchemaError(
+            f"version-4 database requires nullable TEXT "
+            f"{table_name}.{column_name}"
+        )
+
+
+def validate_schema_v4_objects(
+    connection: sqlite3.Connection,
+    *,
+    validate_indexes: bool = True,
+) -> None:
+    """Validate schema v3 plus nullable Operation and Action Plan HMAC metadata."""
+
+    validate_schema_v1_objects(
+        connection,
+        validate_indexes=validate_indexes,
+    )
+
+    required_metadata_columns = (
+        ("sh3_evidence_records", "integrity_metadata"),
+        (
+            "sh3_replay_stage_executions",
+            "result_integrity_metadata",
+        ),
+        (
+            "sh3_replay_operations",
+            "result_integrity_metadata",
+        ),
+        (
+            "sh3_replay_operation_plans",
+            "actions_integrity_metadata",
+        ),
+    )
+
+    for table_name, column_name in required_metadata_columns:
+        _validate_nullable_text_column(
+            connection,
+            table_name=table_name,
+            column_name=column_name,
+        )
+
+    if read_schema_version(connection) != _SCHEMA_VERSION_V4:
+        raise UnsupportedPersistentSchemaVersionError(
+            "version-4 object validation requires schema version 4"
+        )
+
+
 def apply_schema_v3(connection: sqlite3.Connection) -> None:
     """Apply the ordered version-2 to version-3 Stage metadata migration."""
     owns_transaction = not connection.in_transaction
@@ -473,6 +548,94 @@ def apply_schema_v3(connection: sqlite3.Connection) -> None:
         raise
 
 
+def apply_schema_v4(connection: sqlite3.Connection) -> None:
+    """Apply the ordered version-3 to version-4 Operation metadata migration."""
+
+    owns_transaction = not connection.in_transaction
+
+    if owns_transaction:
+        connection.execute("BEGIN IMMEDIATE")
+
+    try:
+        version = read_schema_version(connection)
+
+        if version == _SCHEMA_VERSION_V4:
+            validate_schema_v4_objects(connection)
+            if owns_transaction:
+                connection.execute("COMMIT")
+            return
+
+        if version != _SCHEMA_VERSION_V3:
+            raise UnsupportedPersistentSchemaVersionError(
+                f"schema v4 requires source version 3; found {version}"
+            )
+
+        # Verify the complete v3 source layout before changing either table.
+        validate_schema_v3_objects(connection)
+
+        operation_columns = {
+            str(row[1])
+            for row in connection.execute(
+                "PRAGMA table_info(sh3_replay_operations)"
+            )
+        }
+        plan_columns = {
+            str(row[1])
+            for row in connection.execute(
+                "PRAGMA table_info(sh3_replay_operation_plans)"
+            )
+        }
+
+        if "result_integrity_metadata" in operation_columns:
+            raise PersistentSchemaError(
+                "version-3 Operation table already contains "
+                "result_integrity_metadata; refusing ambiguous upgrade"
+            )
+
+        if "actions_integrity_metadata" in plan_columns:
+            raise PersistentSchemaError(
+                "version-3 Action Plan table already contains "
+                "actions_integrity_metadata; refusing ambiguous upgrade"
+            )
+
+        connection.execute(
+            "ALTER TABLE sh3_replay_operations "
+            "ADD COLUMN result_integrity_metadata TEXT"
+        )
+
+        connection.execute(
+            "ALTER TABLE sh3_replay_operation_plans "
+            "ADD COLUMN actions_integrity_metadata TEXT"
+        )
+
+        connection.execute(
+            "UPDATE sh3_schema_metadata "
+            "SET schema_version = ?, updated_at = CURRENT_TIMESTAMP "
+            "WHERE singleton = 1 AND schema_version = ?",
+            (_SCHEMA_VERSION_V4, _SCHEMA_VERSION_V3),
+        )
+
+        if connection.execute("SELECT changes()").fetchone()[0] != 1:
+            raise PersistentSchemaError(
+                "schema version update was not applied exactly once"
+            )
+
+        if read_schema_version(connection) != _SCHEMA_VERSION_V4:
+            raise UnsupportedPersistentSchemaVersionError(
+                "schema v4 version marker was not written"
+            )
+
+        validate_schema_v4_objects(connection)
+
+        if owns_transaction:
+            connection.execute("COMMIT")
+
+    except Exception:
+        if owns_transaction and connection.in_transaction:
+            connection.execute("ROLLBACK")
+        raise
+
+
 def ensure_schema_for_store(
     database_path: str | PathLike[str],
     *,
@@ -498,10 +661,14 @@ def ensure_schema_for_store(
         connection.execute("PRAGMA foreign_keys = ON")
         version = read_schema_version(connection)
         tables = _user_tables(connection)
-        if version == _SCHEMA_VERSION_V3:
-            validate_schema_v3_objects(connection)
+        if version == _SCHEMA_VERSION_V4:
+            validate_schema_v4_objects(connection)
             return
-        if version in {_SCHEMA_VERSION_V1, _SCHEMA_VERSION_V2} or (version == 0 and tables):
+        if version in {
+            _SCHEMA_VERSION_V1,
+            _SCHEMA_VERSION_V2,
+            _SCHEMA_VERSION_V3,
+            } or (version == 0 and tables):
             raise PersistentSchemaMigrationRequiredError(
                 f"existing database has schema version {version} and requires the "
                 "explicit persistent replay migration command; store constructors "
@@ -523,6 +690,7 @@ def ensure_schema_for_store(
             apply_schema_v1(connection)
             apply_schema_v2(connection)
             apply_schema_v3(connection)
+            apply_schema_v4(connection)
             connection.execute("COMMIT")
         except Exception:
             if connection.in_transaction:

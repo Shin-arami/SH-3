@@ -35,6 +35,7 @@ from infrastructure.security.persistent_schema import (
     validate_schema_v1_objects,
     validate_schema_v2_objects,
     validate_schema_v3_objects,
+    validate_schema_v4_objects,
 )
 from infrastructure.security.persistent_store import ReplayStageKey
 
@@ -1102,7 +1103,7 @@ def check_database(
                     ) from exc
                 legacy_allowed = (
                     (_allow_unversioned_schema and schema_version == 0)
-                    or (_allow_legacy_schema and schema_version in {0, 1, 2})
+                    or (_allow_legacy_schema and schema_version in {0, 1, 2, 3})
                 )
                 if schema_version != CURRENT_SCHEMA_VERSION and not legacy_allowed:
                     raise PersistentReplayReadinessError(
@@ -1160,8 +1161,16 @@ def check_database(
                     not_null=_EVIDENCE_COLUMNS_V1,
                 )
                 try:
-                    if schema_version == 3:
-                        validate_schema_v3_objects(connection, validate_indexes=False)
+                    if schema_version == 4:
+                        validate_schema_v4_objects(
+                            connection,
+                            validate_indexes=False,
+                        )
+                    elif schema_version == 3:
+                        validate_schema_v3_objects(
+                            connection,
+                            validate_indexes=False,
+                        )
                     elif schema_version == 2:
                         validate_schema_v2_objects(
                             connection,

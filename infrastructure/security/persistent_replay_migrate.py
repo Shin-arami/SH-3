@@ -21,10 +21,12 @@ from infrastructure.security.persistent_schema import (
     apply_schema_v1,
     apply_schema_v2,
     apply_schema_v3,
+    apply_schema_v4,
     read_schema_version,
     validate_schema_v1_objects,
     validate_schema_v2_objects,
     validate_schema_v3_objects,
+    validate_schema_v4_objects,
 )
 
 __all__ = [
@@ -32,8 +34,10 @@ __all__ = [
     "apply_schema_v1",
     "apply_schema_v2",
     "apply_schema_v3",
+    "apply_schema_v4",
     "main",
     "migrate_persistent_replay_database",
+    "validate_schema_v4_objects",
 ]
 
 _DEFAULT_TIMEOUT_SECONDS = 5.0
@@ -106,7 +110,7 @@ def migrate_persistent_replay_database(
                 already_current=True,
                 readiness=readiness,
             )
-        if source_version not in {0, 1, 2}:
+        if source_version not in {0, 1, 2, 3}:
             raise PersistentReplayReadinessError(
                 f"database schema version {source_version} has no supported migration path"
             )
@@ -130,9 +134,16 @@ def migrate_persistent_replay_database(
             apply_schema_v2(connection)
             validate_schema_v2_objects(connection)
             applied.append("0002_evidence_hmac_metadata")
-        apply_schema_v3(connection)
-        validate_schema_v3_objects(connection)
-        applied.append("0003_stage_hmac_metadata")
+        if source_version <= 2:
+            apply_schema_v3(connection)
+            validate_schema_v3_objects(connection)
+            applied.append("0003_stage_hmac_metadata")
+        else:
+            validate_schema_v3_objects(connection)
+
+        apply_schema_v4(connection)
+        validate_schema_v4_objects(connection)
+        applied.append("0004_operation_plan_hmac_metadata")
         connection.execute("COMMIT")
     except Exception:
         if connection.in_transaction:

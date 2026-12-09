@@ -107,7 +107,7 @@ def test_check_accepts_store_created_schema(tmp_path: Path) -> None:
 
     assert report.evidence_count == 0
     assert report.replay_claim_count == 0
-    assert report.schema_version == 3
+    assert report.schema_version == 4
     with sqlite3.connect(database) as connection:
         column = next(
             item for item in connection.execute("PRAGMA table_info(sh3_evidence_records)")
