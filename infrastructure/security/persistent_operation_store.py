@@ -874,6 +874,329 @@ class SQLiteReplayOperationStore(_SQLiteDatabase):
                 "persisted replay operation HMAC verification failed"
             )
 
+    @staticmethod
+    def _select_action_plan(
+        connection: sqlite3.Connection,
+        *,
+        tenant_scope: str,
+        parent_stage_key: str,
+    ) -> tuple[Any, ...] | None:
+        row = connection.execute(
+            "SELECT tenant_scope, parent_stage_key, cycle_id, "
+            "cycle_fingerprint, plan_version, actions_json, "
+            "actions_integrity, generation, owner_token, updated_at, "
+            "actions_integrity_metadata "
+            "FROM sh3_replay_operation_plans "
+            "WHERE tenant_scope = ? AND parent_stage_key = ?",
+            (tenant_scope, parent_stage_key),
+        ).fetchone()
+
+        return None if row is None else tuple(row)
+
+    @staticmethod
+    def _action_plan_integrity_context(
+        *,
+        tenant_id: str | None,
+        cycle_id: str,
+        parent_stage_key: str,
+    ) -> IntegrityContext:
+        return IntegrityContext(
+            purpose="persistent-replay",
+            record_kind="operation-plan",
+            record_id=parent_stage_key,
+            tenant_id=tenant_id,
+            cycle_id=cycle_id,
+            parent_id=parent_stage_key,
+        )
+
+    @staticmethod
+    def _action_plan_integrity_payload(
+        *,
+        tenant_scope: str,
+        parent_stage_key: str,
+        cycle_id: str,
+        cycle_fingerprint: str,
+        plan_version: int,
+        actions_json: str,
+        actions_integrity: str,
+    ) -> dict[str, object]:
+        return {
+            "contract_version": 1,
+            "tenant_scope": tenant_scope,
+            "parent_stage_key": parent_stage_key,
+            "cycle_id": cycle_id,
+            "cycle_fingerprint": cycle_fingerprint,
+            "plan_version": plan_version,
+            "actions_json": actions_json,
+            "actions_integrity": actions_integrity,
+        }
+
+    def _authenticate_action_plan(
+        self,
+        *,
+        tenant_scope: str,
+        parent_stage_key: str,
+        cycle_id: str,
+        cycle_fingerprint: str,
+        plan_version: int,
+        actions_json: str,
+        actions_integrity: str,
+    ) -> str | None:
+        if self._integrity_mode is ReplayOperationIntegrityMode.LEGACY_ONLY:
+            return None
+
+        provider = self._integrity_provider
+        if provider is None:
+            raise PersistentEvidenceIntegrityError(
+                "Action Plan HMAC authentication has no provider configured"
+            )
+
+        tenant_id = tenant_scope or None
+
+        context = self._action_plan_integrity_context(
+            tenant_id=tenant_id,
+            cycle_id=cycle_id,
+            parent_stage_key=parent_stage_key,
+        )
+        payload = self._action_plan_integrity_payload(
+            tenant_scope=tenant_scope,
+            parent_stage_key=parent_stage_key,
+            cycle_id=cycle_id,
+            cycle_fingerprint=cycle_fingerprint,
+            plan_version=plan_version,
+            actions_json=actions_json,
+            actions_integrity=actions_integrity,
+        )
+
+        try:
+            metadata = provider.authenticate(context, payload)
+
+            if not isinstance(metadata, IntegrityMetadata):
+                raise TypeError(
+                    "provider returned invalid IntegrityMetadata"
+                )
+
+            return json.dumps(
+                metadata.to_dict(),
+                ensure_ascii=False,
+                allow_nan=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        except Exception as exc:
+            raise PersistentEvidenceIntegrityError(
+                "persisted replay operation plan authentication failed"
+            ) from exc
+
+    def _verify_action_plan_integrity(
+        self,
+        row: tuple[Any, ...],
+    ) -> None:
+        if len(row) != 11:
+            raise PersistentEvidenceIntegrityError(
+                "persisted replay operation plan row is malformed"
+            )
+
+        (
+            tenant_scope,
+            parent_stage_key,
+            cycle_id,
+            cycle_fingerprint,
+            plan_version,
+            actions_json,
+            actions_integrity,
+            generation,
+            owner_token,
+            updated_at,
+            metadata_json,
+        ) = row
+
+        try:
+            if not isinstance(tenant_scope, str):
+                raise ValueError("tenant scope must be text")
+
+            _text("parent_stage_key", parent_stage_key)
+            _text("cycle_id", cycle_id)
+            _text("cycle_fingerprint", cycle_fingerprint)
+            _text("owner_token", owner_token)
+
+            if (
+                isinstance(plan_version, bool)
+                or not isinstance(plan_version, int)
+                or plan_version != 2
+            ):
+                raise ValueError("operation plan version is invalid")
+
+            if (
+                not isinstance(actions_json, str)
+                or not isinstance(actions_integrity, str)
+            ):
+                raise ValueError("operation plan content is invalid")
+
+            if (
+                isinstance(generation, bool)
+                or not isinstance(generation, int)
+                or generation < 1
+            ):
+                raise ValueError("operation plan generation is invalid")
+
+            if (
+                isinstance(updated_at, bool)
+                or not isinstance(updated_at, (int, float))
+                or not math.isfinite(float(updated_at))
+            ):
+                raise ValueError("operation plan timestamp is invalid")
+
+            _decode_replay_operation_plan(
+                actions_json,
+                actions_integrity,
+            )
+
+        except PersistentEvidenceIntegrityError:
+            raise
+        except Exception as exc:
+            raise PersistentEvidenceIntegrityError(
+                "persisted replay operation plan is malformed"
+            ) from exc
+
+        if metadata_json is None:
+            if self._integrity_mode is ReplayOperationIntegrityMode.HMAC_REQUIRED:
+                raise PersistentEvidenceIntegrityError(
+                    "persisted replay operation plan HMAC metadata is required"
+                )
+            return
+
+        if not isinstance(metadata_json, str):
+            raise PersistentEvidenceIntegrityError(
+                "persisted replay operation plan integrity metadata is malformed"
+            )
+
+        try:
+            parsed = parse_integrity_json(metadata_json)
+
+            if not isinstance(parsed, Mapping):
+                raise TypeError(
+                    "integrity metadata must be a JSON object"
+                )
+
+            canonical = json.dumps(
+                parsed,
+                ensure_ascii=False,
+                allow_nan=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+
+            if canonical != metadata_json:
+                raise ValueError(
+                    "integrity metadata is not canonical JSON"
+                )
+
+            metadata = IntegrityMetadata.from_dict(parsed)
+
+        except Exception as exc:
+            raise PersistentEvidenceIntegrityError(
+                "persisted replay operation plan integrity metadata is malformed"
+            ) from exc
+
+        provider = self._integrity_provider
+        if provider is None:
+            raise PersistentEvidenceIntegrityError(
+                "persisted replay operation plan HMAC metadata "
+                "has no verifier configured"
+            )
+
+        context = self._action_plan_integrity_context(
+            tenant_id=tenant_scope or None,
+            cycle_id=cycle_id,
+            parent_stage_key=parent_stage_key,
+        )
+        payload = self._action_plan_integrity_payload(
+            tenant_scope=tenant_scope,
+            parent_stage_key=parent_stage_key,
+            cycle_id=cycle_id,
+            cycle_fingerprint=cycle_fingerprint,
+            plan_version=plan_version,
+            actions_json=actions_json,
+            actions_integrity=actions_integrity,
+        )
+
+        try:
+            verified = provider.verify(
+                context,
+                payload,
+                metadata,
+            )
+        except Exception as exc:
+            raise PersistentEvidenceIntegrityError(
+                "persisted replay operation plan HMAC verification failed"
+            ) from exc
+
+        if verified is not True:
+            raise PersistentEvidenceIntegrityError(
+                "persisted replay operation plan HMAC verification failed"
+            )
+
+    @staticmethod
+    def _validate_action_plan_parent(
+        connection: sqlite3.Connection,
+        *,
+        cycle_id: str,
+        cycle_fingerprint: str,
+        parent_stage_key: str,
+        owner_token: str,
+        generation: int,
+        current_time: float,
+    ) -> None:
+        claim = connection.execute(
+            "SELECT fingerprint, state, generation, owner_token, "
+            "lease_expires_at "
+            "FROM sh3_replay_claims WHERE cycle_id = ?",
+            (cycle_id,),
+        ).fetchone()
+
+        if claim is None:
+            raise ReplayClaimOwnershipError(
+                f"replay claim is missing for {cycle_id}"
+            )
+
+        if claim[0] != cycle_fingerprint:
+            raise ReplayOperationConflictError(
+                f"replay fingerprint conflicts for {cycle_id}"
+            )
+
+        if (
+            claim[1] != "claimed"
+            or claim[2] != generation
+            or claim[3] != owner_token
+            or claim[4] is None
+            or float(claim[4]) <= current_time
+        ):
+            raise ReplayClaimOwnershipError(
+                f"replay claim ownership was lost for {cycle_id}"
+            )
+
+        stage = connection.execute(
+            "SELECT cycle_id, cycle_fingerprint, state, generation, "
+            "owner_token "
+            "FROM sh3_replay_stage_executions "
+            "WHERE idempotency_key = ?",
+            (parent_stage_key,),
+        ).fetchone()
+
+        if (
+            stage is None
+            or stage[0] != cycle_id
+            or stage[1] != cycle_fingerprint
+            or stage[2] != ReplayOperationStatus.CLAIMED.value
+            or stage[3] != generation
+            or stage[4] != owner_token
+        ):
+            raise ReplayClaimOwnershipError(
+                "optimizer action plan requires the active parent "
+                "Stage owner and generation"
+            )
+
     def _revalidate_completed_snapshot(
         self,
         key: ReplayOperationKey,
@@ -938,13 +1261,17 @@ class SQLiteReplayOperationStore(_SQLiteDatabase):
                 raise
 
     def verify_all(self) -> int:
-        """Verify all persisted completed Operation results.
+        """Verify every persisted Operation result and Action Plan.
 
-        The SQLite read connection is closed before any integrity provider
-        verification is performed.
+        All SQLite rows are materialized and the read connection is closed
+        before any external integrity provider is invoked.
+
+        Claimed Operations remain unsigned until completion. Completed
+        Operations and every Action Plan are checked according to the
+        configured legacy/HMAC policy.
         """
         with self._connection() as connection:
-            rows = tuple(
+            operation_rows = tuple(
                 tuple(row)
                 for row in connection.execute(
                     "SELECT tenant_scope, idempotency_key, cycle_id, "
@@ -958,9 +1285,21 @@ class SQLiteReplayOperationStore(_SQLiteDatabase):
                 ).fetchall()
             )
 
+            action_plan_rows = tuple(
+                tuple(row)
+                for row in connection.execute(
+                    "SELECT tenant_scope, parent_stage_key, cycle_id, "
+                    "cycle_fingerprint, plan_version, actions_json, "
+                    "actions_integrity, generation, owner_token, updated_at, "
+                    "actions_integrity_metadata "
+                    "FROM sh3_replay_operation_plans "
+                    "ORDER BY tenant_scope, parent_stage_key"
+                ).fetchall()
+            )
+
         verified = 0
 
-        for row in rows:
+        for row in operation_rows:
             try:
                 key = ReplayOperationKey(
                     idempotency_key=row[1],
@@ -984,6 +1323,10 @@ class SQLiteReplayOperationStore(_SQLiteDatabase):
             if execution.status is ReplayOperationStatus.COMPLETED:
                 self._verify_operation_integrity(key, row)
                 verified += 1
+
+        for row in action_plan_rows:
+            self._verify_action_plan_integrity(row)
+            verified += 1
 
         return verified
 
@@ -1476,196 +1819,304 @@ class SQLiteReplayOperationStore(_SQLiteDatabase):
         registered_action_contracts: Mapping[str, Mapping[str, str]] | None = None,
         now: datetime | None = None,
     ) -> tuple[str, ...]:
-        """Persist the ordered Action plan and its explicit compatibility contract.
+        """Persist or reuse an authenticated immutable Action Plan.
 
-        The first plan for a tenant-scoped parent Stage is immutable. On replay,
-        the persisted Action names and order are authoritative; current optimizer
-        proposals may differ because earlier Actions changed runtime state. Every
-        persisted Action must still be registered with the same contract identifier,
-        implementation version, rollback version, and replay policy. Version-1
-        name-only plans are rejected because their implementation compatibility
-        cannot be established. Owner/generation fencing remains transactional.
+        The immutable plan content is authenticated outside SQLite write
+        transactions. Claim and Stage ownership, plus the complete persisted
+        Plan snapshot, are revalidated transactionally before insert, takeover,
+        or return. Generation, owner_token, and updated_at remain mutable
+        ownership fields and are deliberately excluded from the HMAC payload.
         """
         if tenant_id is not None:
             _text("tenant_id", tenant_id)
+
         _text("cycle_id", cycle_id)
         _text("cycle_fingerprint", cycle_fingerprint)
         _text("parent_stage_key", parent_stage_key)
         _text("owner_token", owner_token)
+
         if (
             isinstance(generation, bool)
             or not isinstance(generation, int)
             or generation < 1
         ):
             raise ValueError("generation must be a positive integer")
+
         if not isinstance(actions, (tuple, list)):
             raise TypeError("actions must be a list or tuple")
-        normalized_actions = tuple(_text("action", item) for item in actions)
+
+        normalized_actions = tuple(
+            _text("action", item)
+            for item in actions
+        )
+
         normalized_contracts = _normalize_action_contracts(
             normalized_actions,
             action_contracts,
         )
+
         normalized_registered_contracts: dict[str, dict[str, str]]
+
         if registered_action_contracts is None:
             normalized_registered_contracts = {
-                contract["name"]: contract for contract in normalized_contracts
+                contract["name"]: contract
+                for contract in normalized_contracts
             }
         else:
             if not isinstance(registered_action_contracts, Mapping):
-                raise TypeError("registered_action_contracts must be a mapping")
-            normalized_registered_contracts = {}
-            for raw_name, raw_contract in registered_action_contracts.items():
-                registered_name = _text("registered_action", raw_name)
-                normalized_registered_contracts[registered_name] = (
-                    _normalize_action_contracts((registered_name,), (raw_contract,))[0]
+                raise TypeError(
+                    "registered_action_contracts must be a mapping"
                 )
+
+            normalized_registered_contracts = {}
+
+            for raw_name, raw_contract in registered_action_contracts.items():
+                registered_name = _text(
+                    "registered_action",
+                    raw_name,
+                )
+                normalized_registered_contracts[registered_name] = (
+                    _normalize_action_contracts(
+                        (registered_name,),
+                        (raw_contract,),
+                    )[0]
+                )
+
         encoded = _canonical_json(
-            {"version": 2, "actions": list(normalized_contracts)}
+            {
+                "version": 2,
+                "actions": list(normalized_contracts),
+            }
         )
+
         integrity = _operation_result_integrity(encoded)
         tenant_scope = tenant_id if tenant_id is not None else ""
         current_time = SQLiteReplayClaimStore._now_timestamp(now)
 
-        with self._connection() as connection:
-            self._begin(connection)
-            try:
-                claim = connection.execute(
-                    "SELECT fingerprint, state, generation, owner_token, lease_expires_at "
-                    "FROM sh3_replay_claims WHERE cycle_id = ?",
-                    (cycle_id,),
-                ).fetchone()
-                if claim is None:
-                    raise ReplayClaimOwnershipError(
-                        f"replay claim is missing for {cycle_id}"
+        for _attempt in range(8):
+            # Phase 1: capture a consistent read snapshot. BEGIN is deferred;
+            # no SQLite write lock is held while the Provider is called.
+            with self._connection() as connection:
+                connection.execute("BEGIN")
+
+                try:
+                    self._validate_action_plan_parent(
+                        connection,
+                        cycle_id=cycle_id,
+                        cycle_fingerprint=cycle_fingerprint,
+                        parent_stage_key=parent_stage_key,
+                        owner_token=owner_token,
+                        generation=generation,
+                        current_time=current_time,
                     )
-                if claim[0] != cycle_fingerprint:
+
+                    snapshot = self._select_action_plan(
+                        connection,
+                        tenant_scope=tenant_scope,
+                        parent_stage_key=parent_stage_key,
+                    )
+
+                    connection.execute("COMMIT")
+
+                except Exception:
+                    self._rollback(connection)
+                    raise
+
+            if snapshot is None:
+                # New Plan: authenticate immutable content before entering
+                # BEGIN IMMEDIATE. LEGACY_ONLY deliberately returns None.
+                metadata_json = self._authenticate_action_plan(
+                    tenant_scope=tenant_scope,
+                    parent_stage_key=parent_stage_key,
+                    cycle_id=cycle_id,
+                    cycle_fingerprint=cycle_fingerprint,
+                    plan_version=2,
+                    actions_json=encoded,
+                    actions_integrity=integrity,
+                )
+
+                result = normalized_actions
+                stored_generation: int | None = None
+                stored_owner: str | None = None
+
+            else:
+                # Existing Plan: validate SHA-256 and HMAC after the read
+                # connection has been closed.
+                self._verify_action_plan_integrity(snapshot)
+
+                if (
+                    snapshot[0] != tenant_scope
+                    or snapshot[1] != parent_stage_key
+                    or snapshot[2] != cycle_id
+                    or snapshot[3] != cycle_fingerprint
+                    or isinstance(snapshot[4], bool)
+                    or not isinstance(snapshot[4], int)
+                    or snapshot[4] != 2
+                ):
                     raise ReplayOperationConflictError(
-                        f"replay fingerprint conflicts for {cycle_id}"
-                    )
-                if (
-                    claim[1] != "claimed"
-                    or claim[2] != generation
-                    or claim[3] != owner_token
-                    or claim[4] is None
-                    or float(claim[4]) <= current_time
-                ):
-                    raise ReplayClaimOwnershipError(
-                        f"replay claim ownership was lost for {cycle_id}"
+                        "optimizer action plan identity or version conflicts"
                     )
 
-                stage = connection.execute(
-                    "SELECT cycle_id, cycle_fingerprint, state, generation, owner_token "
-                    "FROM sh3_replay_stage_executions WHERE idempotency_key = ?",
-                    (parent_stage_key,),
-                ).fetchone()
-                if (
-                    stage is None
-                    or stage[0] != cycle_id
-                    or stage[1] != cycle_fingerprint
-                    or stage[2] != ReplayOperationStatus.CLAIMED.value
-                    or stage[3] != generation
-                    or stage[4] != owner_token
-                ):
-                    raise ReplayClaimOwnershipError(
-                        "optimizer action plan requires the active parent Stage owner and generation"
+                stored_contracts = _decode_replay_operation_plan(
+                    snapshot[5],
+                    snapshot[6],
+                )
+
+                for stored_contract in stored_contracts:
+                    registered_contract = normalized_registered_contracts.get(
+                        stored_contract["name"]
                     )
 
-                existing = connection.execute(
-                    "SELECT cycle_id, cycle_fingerprint, plan_version, actions_json, "
-                    "actions_integrity, generation, owner_token "
-                    "FROM sh3_replay_operation_plans "
-                    "WHERE tenant_scope = ? AND parent_stage_key = ?",
-                    (tenant_scope, parent_stage_key),
-                ).fetchone()
-                if existing is None:
-                    connection.execute(
-                        "INSERT INTO sh3_replay_operation_plans "
-                        "(tenant_scope, parent_stage_key, cycle_id, cycle_fingerprint, "
-                        "plan_version, actions_json, actions_integrity, generation, "
-                        "owner_token, updated_at) VALUES (?, ?, ?, ?, 2, ?, ?, ?, ?, ?)",
-                        (
-                            tenant_scope,
-                            parent_stage_key,
-                            cycle_id,
-                            cycle_fingerprint,
-                            encoded,
-                            integrity,
-                            generation,
-                            owner_token,
-                            current_time,
-                        ),
-                    )
-                    result = normalized_actions
-                else:
-                    if (
-                        existing[0] != cycle_id
-                        or existing[1] != cycle_fingerprint
-                        or isinstance(existing[2], bool)
-                        or not isinstance(existing[2], int)
-                        or existing[2] != 2
-                    ):
+                    if registered_contract is None:
                         raise ReplayOperationConflictError(
-                            "optimizer action plan identity or version conflicts"
+                            "persisted optimizer Action is no longer registered: "
+                            + stored_contract["name"]
                         )
-                    stored_contracts = _decode_replay_operation_plan(existing[3], existing[4])
-                    for stored_contract in stored_contracts:
-                        registered_contract = normalized_registered_contracts.get(
-                            stored_contract["name"]
+
+                    if registered_contract != stored_contract:
+                        raise ReplayOperationConflictError(
+                            "persisted optimizer Action plan is incompatible "
+                            "with the registered Action contracts"
                         )
-                        if registered_contract is None:
-                            raise ReplayOperationConflictError(
-                                "persisted optimizer Action is no longer registered: "
-                                + stored_contract["name"]
-                            )
-                        if registered_contract != stored_contract:
-                            raise ReplayOperationConflictError(
-                                "persisted optimizer Action plan is incompatible with the "
-                                "registered Action contracts"
-                            )
-                    result = tuple(contract["name"] for contract in stored_contracts)
-                    stored_generation = existing[5]
-                    stored_owner = existing[6]
-                    if (
-                        isinstance(stored_generation, bool)
-                        or not isinstance(stored_generation, int)
-                        or stored_generation < 1
-                    ):
-                        raise PersistentEvidenceIntegrityError(
-                            "persisted optimizer action plan generation is invalid"
-                        )
-                    if stored_generation > generation:
-                        raise ReplayClaimOwnershipError(
-                            "optimizer action plan is owned by a newer generation"
-                        )
-                    if stored_generation == generation and stored_owner != owner_token:
-                        raise ReplayClaimOwnershipError(
-                            "optimizer action plan is owned by another worker"
-                        )
-                    if stored_generation < generation:
-                        cursor = connection.execute(
-                            "UPDATE sh3_replay_operation_plans "
-                            "SET generation = ?, owner_token = ?, updated_at = ? "
-                            "WHERE tenant_scope = ? AND parent_stage_key = ? "
-                            "AND generation = ? AND owner_token = ?",
+
+                result = tuple(
+                    contract["name"]
+                    for contract in stored_contracts
+                )
+
+                stored_generation = snapshot[7]
+                stored_owner = snapshot[8]
+
+                if (
+                    isinstance(stored_generation, bool)
+                    or not isinstance(stored_generation, int)
+                    or stored_generation < 1
+                ):
+                    raise PersistentEvidenceIntegrityError(
+                        "persisted optimizer action plan generation is invalid"
+                    )
+
+                if not isinstance(stored_owner, str) or not stored_owner.strip():
+                    raise PersistentEvidenceIntegrityError(
+                        "persisted optimizer action plan owner is invalid"
+                    )
+
+                if stored_generation > generation:
+                    raise ReplayClaimOwnershipError(
+                        "optimizer action plan is owned by a newer generation"
+                    )
+
+                if (
+                    stored_generation == generation
+                    and stored_owner != owner_token
+                ):
+                    raise ReplayClaimOwnershipError(
+                        "optimizer action plan is owned by another worker"
+                    )
+
+                metadata_json = snapshot[10]
+
+            # Phase 2: revalidate the owner and exact Plan snapshot under
+            # BEGIN IMMEDIATE. No Provider method is called in this block.
+            retry = False
+
+            with self._connection() as connection:
+                self._begin(connection)
+
+                try:
+                    self._validate_action_plan_parent(
+                        connection,
+                        cycle_id=cycle_id,
+                        cycle_fingerprint=cycle_fingerprint,
+                        parent_stage_key=parent_stage_key,
+                        owner_token=owner_token,
+                        generation=generation,
+                        current_time=current_time,
+                    )
+
+                    current = self._select_action_plan(
+                        connection,
+                        tenant_scope=tenant_scope,
+                        parent_stage_key=parent_stage_key,
+                    )
+
+                    if current != snapshot:
+                        # Another worker changed or created the Plan while
+                        # Provider I/O was running. Retry from a fresh snapshot.
+                        self._rollback(connection)
+                        retry = True
+
+                    elif snapshot is None:
+                        connection.execute(
+                            "INSERT INTO sh3_replay_operation_plans "
+                            "(tenant_scope, parent_stage_key, cycle_id, "
+                            "cycle_fingerprint, plan_version, actions_json, "
+                            "actions_integrity, generation, owner_token, "
+                            "updated_at, actions_integrity_metadata) "
+                            "VALUES (?, ?, ?, ?, 2, ?, ?, ?, ?, ?, ?)",
                             (
+                                tenant_scope,
+                                parent_stage_key,
+                                cycle_id,
+                                cycle_fingerprint,
+                                encoded,
+                                integrity,
                                 generation,
                                 owner_token,
                                 current_time,
-                                tenant_scope,
-                                parent_stage_key,
-                                stored_generation,
-                                stored_owner,
+                                metadata_json,
                             ),
                         )
-                        if cursor.rowcount != 1:
-                            raise ReplayClaimOwnershipError(
-                                "optimizer action plan ownership takeover was lost"
+
+                        self._commit(connection)
+                        return result
+
+                    else:
+                        assert stored_generation is not None
+                        assert stored_owner is not None
+
+                        if stored_generation < generation:
+                            cursor = connection.execute(
+                                "UPDATE sh3_replay_operation_plans "
+                                "SET generation = ?, owner_token = ?, "
+                                "updated_at = ? "
+                                "WHERE tenant_scope = ? "
+                                "AND parent_stage_key = ? "
+                                "AND generation = ? "
+                                "AND owner_token = ?",
+                                (
+                                    generation,
+                                    owner_token,
+                                    current_time,
+                                    tenant_scope,
+                                    parent_stage_key,
+                                    stored_generation,
+                                    stored_owner,
+                                ),
                             )
-                self._commit(connection)
-                return result
-            except Exception:
-                self._rollback(connection)
-                raise
+
+                            if cursor.rowcount != 1:
+                                raise ReplayClaimOwnershipError(
+                                    "optimizer action plan ownership takeover "
+                                    "was lost"
+                                )
+
+                        # Existing HMAC metadata is intentionally preserved.
+                        # Only mutable ownership fields can change.
+                        self._commit(connection)
+                        return result
+
+                except Exception:
+                    self._rollback(connection)
+                    raise
+
+            if retry:
+                continue
+
+        raise ReplayClaimOwnershipError(
+            "optimizer action plan changed repeatedly during "
+            "integrity verification"
+        )
 
     def count_plans(self, *, cycle_id: str | None = None) -> int:
         if cycle_id is not None:
