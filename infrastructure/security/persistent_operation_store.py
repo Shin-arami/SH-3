@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -11,6 +12,12 @@ from os import PathLike
 from types import MappingProxyType
 from typing import Any
 
+from infrastructure.security.integrity import (
+    IntegrityContext,
+    IntegrityMetadata,
+    IntegrityProvider,
+    parse_integrity_json,
+)
 from infrastructure.security.persistent_store import (
     PersistentEvidenceIntegrityError,
     ReplayClaimError,
@@ -20,11 +27,15 @@ from infrastructure.security.persistent_store import (
     _SQLiteDatabase,
     _text,
 )
+from infrastructure.security.replay_operation_integrity import (
+    ReplayOperationIntegrityMode,
+)
 
 __all__ = [
     "ReplayOperationBusyError",
     "ReplayOperationConflictError",
     "ReplayOperationExecution",
+    "ReplayOperationIntegrityMode",
     "ReplayOperationKey",
     "ReplayOperationKind",
     "ReplayOperationParentError",
@@ -291,33 +302,70 @@ class SQLiteReplayOperationStore(_SQLiteDatabase):
     generation; completed outcomes are reusable by later generations.
     """
 
-    __slots__ = ()
+    __slots__ = ("_integrity_mode", "_integrity_provider")
 
     def __init__(
         self,
         database_path: str | PathLike[str],
         *,
         timeout_seconds: float = 5.0,
+        integrity_mode: ReplayOperationIntegrityMode = (
+            ReplayOperationIntegrityMode.LEGACY_ONLY
+        ),
+        integrity_provider: IntegrityProvider | None = None,
     ) -> None:
-        super().__init__(database_path, timeout_seconds=timeout_seconds)
+        if not isinstance(integrity_mode, ReplayOperationIntegrityMode):
+            raise TypeError(
+                "integrity_mode must be ReplayOperationIntegrityMode"
+            )
+
+        if integrity_provider is not None and (
+            not callable(getattr(integrity_provider, "authenticate", None))
+            or not callable(getattr(integrity_provider, "verify", None))
+        ):
+            raise TypeError(
+                "integrity_provider must implement authenticate and verify"
+            )
+
+        if (
+            integrity_mode is ReplayOperationIntegrityMode.HMAC_REQUIRED
+            and integrity_provider is None
+        ):
+            raise ValueError(
+                "HMAC_REQUIRED Operation integrity requires an IntegrityProvider"
+            )
+
+        self._integrity_mode = integrity_mode
+        self._integrity_provider = integrity_provider
+
+        super().__init__(
+            database_path,
+            timeout_seconds=timeout_seconds,
+        )
+
         with self._connection() as connection:
             required_tables = {
                 "sh3_replay_claims",
                 "sh3_replay_stage_executions",
             }
+
             present_tables = {
                 str(row[0])
                 for row in connection.execute(
                     "SELECT name FROM sqlite_master WHERE type = 'table'"
                 )
             }
+
             missing = required_tables - present_tables
+
             if missing:
                 raise ValueError(
                     "SQLiteReplayOperationStore requires existing replay tables: "
                     + ", ".join(sorted(missing))
                 )
+
             connection.execute("PRAGMA journal_mode = WAL")
+
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS sh3_replay_operations (
@@ -346,7 +394,10 @@ class SQLiteReplayOperationStore(_SQLiteDatabase):
                     FOREIGN KEY (parent_stage_key)
                         REFERENCES sh3_replay_stage_executions(idempotency_key),
                     FOREIGN KEY (tenant_scope, parent_operation_key)
-                        REFERENCES sh3_replay_operations(tenant_scope, idempotency_key),
+                        REFERENCES sh3_replay_operations(
+                            tenant_scope,
+                            idempotency_key
+                        ),
                     CHECK (
                         (operation_kind = 'action' AND parent_operation_key IS NULL)
                         OR
@@ -370,14 +421,18 @@ class SQLiteReplayOperationStore(_SQLiteDatabase):
                 )
                 """
             )
+
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS sh3_replay_operations_cycle_state_idx "
                 "ON sh3_replay_operations(cycle_id, state)"
             )
+
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS sh3_replay_operations_parent_stage_idx "
-                "ON sh3_replay_operations(parent_stage_key, operation_kind, ordinal)"
+                "ON sh3_replay_operations("
+                "parent_stage_key, operation_kind, ordinal)"
             )
+
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS sh3_replay_operation_plans (
@@ -530,7 +585,10 @@ class SQLiteReplayOperationStore(_SQLiteDatabase):
             owner_token,
             result_json,
             result_integrity,
+            updated_at,
+            result_integrity_metadata,
         ) = row
+
         try:
             stored_key = ReplayOperationKey(
                 idempotency_key=idempotency_key,
@@ -548,10 +606,12 @@ class SQLiteReplayOperationStore(_SQLiteDatabase):
             raise PersistentEvidenceIntegrityError(
                 "persisted replay operation identity is malformed"
             ) from exc
+
         if stored_key != key:
             raise ReplayOperationConflictError(
                 f"replay operation identity conflicts for {key.idempotency_key}"
             )
+
         if (
             isinstance(generation, bool)
             or not isinstance(generation, int)
@@ -563,16 +623,28 @@ class SQLiteReplayOperationStore(_SQLiteDatabase):
             raise PersistentEvidenceIntegrityError(
                 "persisted replay operation ownership metadata is invalid"
             )
+
+        if (
+            isinstance(updated_at, bool)
+            or not isinstance(updated_at, (int, float))
+            or not math.isfinite(float(updated_at))
+        ):
+            raise PersistentEvidenceIntegrityError(
+                "persisted replay operation timestamp is invalid"
+            )
+
         if state == ReplayOperationStatus.CLAIMED.value:
             if (
                 not isinstance(owner_token, str)
                 or not owner_token.strip()
                 or result_json is not None
                 or result_integrity is not None
+                or result_integrity_metadata is not None
             ):
                 raise PersistentEvidenceIntegrityError(
                     "persisted claimed replay operation is inconsistent"
                 )
+
             return ReplayOperationExecution(
                 key=key,
                 status=ReplayOperationStatus.CLAIMED,
@@ -580,6 +652,7 @@ class SQLiteReplayOperationStore(_SQLiteDatabase):
                 attempts=attempts,
                 owner_token=owner_token,
             )
+
         if state == ReplayOperationStatus.COMPLETED.value:
             if (
                 owner_token is not None
@@ -589,7 +662,12 @@ class SQLiteReplayOperationStore(_SQLiteDatabase):
                 raise PersistentEvidenceIntegrityError(
                     "persisted completed replay operation is inconsistent"
                 )
-            result = _decode_replay_operation_result(result_json, result_integrity)
+
+            result = _decode_replay_operation_result(
+                result_json,
+                result_integrity,
+            )
+
             return ReplayOperationExecution(
                 key=key,
                 status=ReplayOperationStatus.COMPLETED,
@@ -598,6 +676,7 @@ class SQLiteReplayOperationStore(_SQLiteDatabase):
                 owner_token=None,
                 result=result,
             )
+
         raise PersistentEvidenceIntegrityError(
             f"unknown replay operation state: {state}"
         )
@@ -611,21 +690,320 @@ class SQLiteReplayOperationStore(_SQLiteDatabase):
             "SELECT tenant_scope, idempotency_key, cycle_id, cycle_fingerprint, "
             "parent_stage_key, operation_kind, operation_name, ordinal, "
             "parent_operation_key, input_fingerprint, state, generation, "
-            "attempts, owner_token, result_json, result_integrity "
+            "attempts, owner_token, result_json, result_integrity, "
+            "updated_at, result_integrity_metadata "
             "FROM sh3_replay_operations "
             "WHERE tenant_scope = ? AND idempotency_key = ?",
             (key.tenant_scope, key.idempotency_key),
         ).fetchone()
+
         return None if row is None else tuple(row)
 
+    @staticmethod
+    def _integrity_context(
+        key: ReplayOperationKey,
+    ) -> IntegrityContext:
+        return IntegrityContext(
+            purpose="persistent-replay",
+            record_kind="operation-execution",
+            record_id=key.idempotency_key,
+            tenant_id=key.tenant_id,
+            cycle_id=key.cycle_id,
+            parent_id=key.parent_stage_key,
+        )
+
+    @staticmethod
+    def _integrity_payload(
+        key: ReplayOperationKey,
+        *,
+        generation: int,
+        attempts: int,
+        result_json: str,
+        result_integrity: str,
+        updated_at: float,
+    ) -> dict[str, object]:
+        return {
+            "contract_version": 1,
+            "tenant_scope": key.tenant_scope,
+            "idempotency_key": key.idempotency_key,
+            "cycle_id": key.cycle_id,
+            "cycle_fingerprint": key.cycle_fingerprint,
+            "parent_stage_key": key.parent_stage_key,
+            "operation_kind": key.operation_kind.value,
+            "operation_name": key.operation_name,
+            "ordinal": key.ordinal,
+            "parent_operation_key": key.parent_operation_key,
+            "input_fingerprint": key.input_fingerprint,
+            "state": ReplayOperationStatus.COMPLETED.value,
+            "generation": generation,
+            "attempts": attempts,
+            "result_json": result_json,
+            "result_integrity": result_integrity,
+            "updated_at": updated_at,
+        }
+
+    def _authenticate_result(
+        self,
+        key: ReplayOperationKey,
+        *,
+        generation: int,
+        attempts: int,
+        result_json: str,
+        result_integrity: str,
+        updated_at: float,
+    ) -> str | None:
+        if self._integrity_mode is ReplayOperationIntegrityMode.LEGACY_ONLY:
+            return None
+
+        provider = self._integrity_provider
+        if provider is None:
+            raise PersistentEvidenceIntegrityError(
+                "Operation HMAC authentication has no provider configured"
+            )
+
+        payload = self._integrity_payload(
+            key,
+            generation=generation,
+            attempts=attempts,
+            result_json=result_json,
+            result_integrity=result_integrity,
+            updated_at=updated_at,
+        )
+
+        try:
+            metadata = provider.authenticate(
+                self._integrity_context(key),
+                payload,
+            )
+
+            if not isinstance(metadata, IntegrityMetadata):
+                raise TypeError(
+                    "provider returned invalid IntegrityMetadata"
+                )
+
+            return json.dumps(
+                metadata.to_dict(),
+                ensure_ascii=False,
+                allow_nan=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        except Exception as exc:
+            raise PersistentEvidenceIntegrityError(
+                "persisted replay operation result authentication failed"
+            ) from exc
+
+    def _verify_operation_integrity(
+        self,
+        key: ReplayOperationKey,
+        row: tuple[Any, ...],
+    ) -> None:
+        metadata_json = row[17]
+
+        if metadata_json is None:
+            if (
+                self._integrity_mode
+                is ReplayOperationIntegrityMode.HMAC_REQUIRED
+            ):
+                raise PersistentEvidenceIntegrityError(
+                    "persisted replay operation HMAC metadata is required"
+                )
+            return
+
+        if not isinstance(metadata_json, str):
+            raise PersistentEvidenceIntegrityError(
+                "persisted replay operation integrity metadata is malformed"
+            )
+
+        try:
+            parsed = parse_integrity_json(metadata_json)
+
+            if not isinstance(parsed, Mapping):
+                raise TypeError(
+                    "integrity metadata must be a JSON object"
+                )
+
+            canonical = json.dumps(
+                parsed,
+                ensure_ascii=False,
+                allow_nan=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+
+            if canonical != metadata_json:
+                raise ValueError(
+                    "integrity metadata is not canonical JSON"
+                )
+
+            metadata = IntegrityMetadata.from_dict(parsed)
+
+        except Exception as exc:
+            raise PersistentEvidenceIntegrityError(
+                "persisted replay operation integrity metadata is malformed"
+            ) from exc
+
+        provider = self._integrity_provider
+        if provider is None:
+            raise PersistentEvidenceIntegrityError(
+                "persisted replay operation HMAC metadata has no verifier configured"
+            )
+
+        payload = self._integrity_payload(
+            key,
+            generation=int(row[11]),
+            attempts=int(row[12]),
+            result_json=str(row[14]),
+            result_integrity=str(row[15]),
+            updated_at=float(row[16]),
+        )
+
+        try:
+            verified = provider.verify(
+                self._integrity_context(key),
+                payload,
+                metadata,
+            )
+        except Exception as exc:
+            raise PersistentEvidenceIntegrityError(
+                "persisted replay operation HMAC verification failed"
+            ) from exc
+
+        if verified is not True:
+            raise PersistentEvidenceIntegrityError(
+                "persisted replay operation HMAC verification failed"
+            )
+
+    def _revalidate_completed_snapshot(
+        self,
+        key: ReplayOperationKey,
+        owner_token: str,
+        generation: int,
+        current_time: float,
+        snapshot: tuple[Any, ...],
+    ) -> ReplayOperationExecution:
+        with self._connection() as connection:
+            self._begin(connection)
+
+            try:
+                self._validate_parent_owner(
+                    connection,
+                    key,
+                    owner_token,
+                    generation,
+                    current_time,
+                )
+
+                (
+                    parent_stage_state,
+                    parent_stage_generation,
+                    parent_stage_owner,
+                ) = self._validate_parent_stage(connection, key)
+
+                self._validate_parent_operation(connection, key)
+
+                if (
+                    parent_stage_state
+                    == ReplayOperationStatus.CLAIMED.value
+                    and (
+                        parent_stage_generation != generation
+                        or parent_stage_owner != owner_token
+                    )
+                ):
+                    raise ReplayClaimOwnershipError(
+                        "completed operation reuse requires the active parent Stage owner"
+                    )
+
+                current = self._select_operation(connection, key)
+
+                if current is None or current != snapshot:
+                    raise ReplayClaimOwnershipError(
+                        "replay operation changed during integrity verification: "
+                        f"{key.idempotency_key}"
+                    )
+
+                execution = self._execution_from_row(key, current)
+
+                if execution.status is not ReplayOperationStatus.COMPLETED:
+                    raise ReplayClaimOwnershipError(
+                        "replay operation is no longer completed: "
+                        f"{key.idempotency_key}"
+                    )
+
+                self._commit(connection)
+                return execution
+
+            except Exception:
+                self._rollback(connection)
+                raise
+
+    def verify_all(self) -> int:
+        """Verify all persisted completed Operation results.
+
+        The SQLite read connection is closed before any integrity provider
+        verification is performed.
+        """
+        with self._connection() as connection:
+            rows = tuple(
+                tuple(row)
+                for row in connection.execute(
+                    "SELECT tenant_scope, idempotency_key, cycle_id, "
+                    "cycle_fingerprint, parent_stage_key, operation_kind, "
+                    "operation_name, ordinal, parent_operation_key, "
+                    "input_fingerprint, state, generation, attempts, "
+                    "owner_token, result_json, result_integrity, "
+                    "updated_at, result_integrity_metadata "
+                    "FROM sh3_replay_operations "
+                    "ORDER BY tenant_scope, idempotency_key"
+                ).fetchall()
+            )
+
+        verified = 0
+
+        for row in rows:
+            try:
+                key = ReplayOperationKey(
+                    idempotency_key=row[1],
+                    tenant_id=row[0] or None,
+                    cycle_id=row[2],
+                    cycle_fingerprint=row[3],
+                    parent_stage_key=row[4],
+                    operation_kind=ReplayOperationKind(row[5]),
+                    operation_name=row[6],
+                    ordinal=row[7],
+                    parent_operation_key=row[8],
+                    input_fingerprint=row[9],
+                )
+            except (TypeError, ValueError) as exc:
+                raise PersistentEvidenceIntegrityError(
+                    "persisted replay operation identity is malformed"
+                ) from exc
+
+            execution = self._execution_from_row(key, row)
+
+            if execution.status is ReplayOperationStatus.COMPLETED:
+                self._verify_operation_integrity(key, row)
+                verified += 1
+
+        return verified
+
     def get(self, key: ReplayOperationKey) -> ReplayOperationExecution | None:
+        """Return an Operation execution after validating persisted integrity."""
         if not isinstance(key, ReplayOperationKey):
             raise TypeError("key must be ReplayOperationKey")
+
         with self._connection() as connection:
             row = self._select_operation(connection, key)
+
         if row is None:
             return None
-        return self._execution_from_row(key, row)
+
+        execution = self._execution_from_row(key, row)
+
+        if execution.status is ReplayOperationStatus.COMPLETED:
+            self._verify_operation_integrity(key, row)
+
+        return execution
 
     def begin(
         self,
@@ -637,127 +1015,186 @@ class SQLiteReplayOperationStore(_SQLiteDatabase):
     ) -> ReplayOperationExecution:
         if not isinstance(key, ReplayOperationKey):
             raise TypeError("key must be ReplayOperationKey")
+
         _text("owner_token", owner_token)
+
         if (
             isinstance(generation, bool)
             or not isinstance(generation, int)
             or generation < 1
         ):
             raise ValueError("generation must be a positive integer")
+
         current_time = SQLiteReplayClaimStore._now_timestamp(now)
+        completed_snapshot: tuple[Any, ...] | None = None
+
         with self._connection() as connection:
             self._begin(connection)
+
             try:
                 self._validate_parent_owner(
-                    connection, key, owner_token, generation, current_time
+                    connection,
+                    key,
+                    owner_token,
+                    generation,
+                    current_time,
                 )
+
                 (
                     parent_stage_state,
                     parent_stage_generation,
                     parent_stage_owner,
                 ) = self._validate_parent_stage(connection, key)
+
                 self._validate_parent_operation(connection, key)
+
                 row = self._select_operation(connection, key)
+
                 if parent_stage_state == ReplayOperationStatus.COMPLETED.value:
                     if row is None:
                         raise ReplayOperationParentError(
                             "completed parent replay stage has no persisted operation"
                         )
+
                     completed = self._execution_from_row(key, row)
+
                     if completed.status is not ReplayOperationStatus.COMPLETED:
                         raise ReplayOperationParentError(
                             "completed parent replay stage contains an unfinished operation"
                         )
+
+                    completed_snapshot = row
                     self._commit(connection)
-                    return completed
-                if (
-                    parent_stage_state != ReplayOperationStatus.CLAIMED.value
-                    or parent_stage_generation != generation
-                    or parent_stage_owner != owner_token
-                ):
-                    raise ReplayClaimOwnershipError(
-                        "operation execution requires the active parent stage owner and generation"
-                    )
-                if row is None:
-                    connection.execute(
-                        "INSERT INTO sh3_replay_operations "
-                        "(tenant_scope, idempotency_key, cycle_id, cycle_fingerprint, "
-                        "parent_stage_key, operation_kind, operation_name, ordinal, "
-                        "parent_operation_key, input_fingerprint, state, generation, "
-                        "attempts, owner_token, result_json, result_integrity, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'claimed', ?, 1, ?, NULL, NULL, ?)",
-                        (
-                            key.tenant_scope,
-                            key.idempotency_key,
-                            key.cycle_id,
-                            key.cycle_fingerprint,
-                            key.parent_stage_key,
-                            key.operation_kind.value,
-                            key.operation_name,
-                            key.ordinal,
-                            key.parent_operation_key,
-                            key.input_fingerprint,
-                            generation,
-                            owner_token,
-                            current_time,
-                        ),
-                    )
-                    self._commit(connection)
-                    return ReplayOperationExecution(
-                        key=key,
-                        status=ReplayOperationStatus.CLAIMED,
-                        generation=generation,
-                        attempts=1,
-                        owner_token=owner_token,
-                    )
-                execution = self._execution_from_row(key, row)
-                if execution.status is ReplayOperationStatus.COMPLETED:
-                    self._commit(connection)
-                    return execution
-                if (
-                    execution.generation == generation
-                    and execution.owner_token == owner_token
-                ):
-                    raise ReplayOperationBusyError(
-                        f"replay operation is already claimed: {key.idempotency_key}"
-                    )
-                if execution.generation >= generation:
-                    raise ReplayClaimOwnershipError(
-                        f"replay operation generation is newer or conflicts: "
-                        f"{key.idempotency_key}"
-                    )
-                next_attempts = execution.attempts + 1
-                cursor = connection.execute(
-                    "UPDATE sh3_replay_operations "
-                    "SET generation = ?, attempts = ?, owner_token = ?, updated_at = ? "
-                    "WHERE tenant_scope = ? AND idempotency_key = ? "
-                    "AND state = 'claimed' AND generation = ? AND owner_token = ?",
-                    (
-                        generation,
-                        next_attempts,
-                        owner_token,
-                        current_time,
-                        key.tenant_scope,
-                        key.idempotency_key,
-                        execution.generation,
-                        execution.owner_token,
-                    ),
-                )
-                if cursor.rowcount != 1:
-                    raise ReplayClaimOwnershipError(
-                        f"replay operation takeover was lost: {key.idempotency_key}"
-                    )
-                self._commit(connection)
-                return ReplayOperationExecution(
-                    key=key,
-                    status=ReplayOperationStatus.CLAIMED,
-                    generation=generation,
-                    attempts=next_attempts,
-                    owner_token=owner_token,
-                )
+
+                else:
+                    if (
+                        parent_stage_state
+                        != ReplayOperationStatus.CLAIMED.value
+                        or parent_stage_generation != generation
+                        or parent_stage_owner != owner_token
+                    ):
+                        raise ReplayClaimOwnershipError(
+                            "operation execution requires the active parent stage owner and generation"
+                        )
+
+                    if row is None:
+                        connection.execute(
+                            "INSERT INTO sh3_replay_operations "
+                            "(tenant_scope, idempotency_key, cycle_id, "
+                            "cycle_fingerprint, parent_stage_key, operation_kind, "
+                            "operation_name, ordinal, parent_operation_key, "
+                            "input_fingerprint, state, generation, attempts, "
+                            "owner_token, result_json, result_integrity, updated_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                            "'claimed', ?, 1, ?, NULL, NULL, ?)",
+                            (
+                                key.tenant_scope,
+                                key.idempotency_key,
+                                key.cycle_id,
+                                key.cycle_fingerprint,
+                                key.parent_stage_key,
+                                key.operation_kind.value,
+                                key.operation_name,
+                                key.ordinal,
+                                key.parent_operation_key,
+                                key.input_fingerprint,
+                                generation,
+                                owner_token,
+                                current_time,
+                            ),
+                        )
+
+                        self._commit(connection)
+
+                        return ReplayOperationExecution(
+                            key=key,
+                            status=ReplayOperationStatus.CLAIMED,
+                            generation=generation,
+                            attempts=1,
+                            owner_token=owner_token,
+                        )
+
+                    execution = self._execution_from_row(key, row)
+
+                    if execution.status is ReplayOperationStatus.COMPLETED:
+                        completed_snapshot = row
+                        self._commit(connection)
+
+                    elif (
+                        execution.generation == generation
+                        and execution.owner_token == owner_token
+                    ):
+                        raise ReplayOperationBusyError(
+                            f"replay operation is already claimed: {key.idempotency_key}"
+                        )
+
+                    elif execution.generation >= generation:
+                        raise ReplayClaimOwnershipError(
+                            "replay operation generation is newer or conflicts: "
+                            f"{key.idempotency_key}"
+                        )
+
+                    else:
+                        next_attempts = execution.attempts + 1
+
+                        cursor = connection.execute(
+                            "UPDATE sh3_replay_operations "
+                            "SET generation = ?, attempts = ?, "
+                            "owner_token = ?, updated_at = ? "
+                            "WHERE tenant_scope = ? AND idempotency_key = ? "
+                            "AND state = 'claimed' "
+                            "AND generation = ? AND owner_token = ?",
+                            (
+                                generation,
+                                next_attempts,
+                                owner_token,
+                                current_time,
+                                key.tenant_scope,
+                                key.idempotency_key,
+                                execution.generation,
+                                execution.owner_token,
+                            ),
+                        )
+
+                        if cursor.rowcount != 1:
+                            raise ReplayClaimOwnershipError(
+                                "replay operation takeover was lost: "
+                                f"{key.idempotency_key}"
+                            )
+
+                        self._commit(connection)
+
+                        return ReplayOperationExecution(
+                            key=key,
+                            status=ReplayOperationStatus.CLAIMED,
+                            generation=generation,
+                            attempts=next_attempts,
+                            owner_token=owner_token,
+                        )
+
             except Exception:
                 self._rollback(connection)
                 raise
+
+        if completed_snapshot is None:
+            raise PersistentEvidenceIntegrityError(
+                "completed replay operation snapshot was not captured"
+            )
+
+        # Verify the completed result only after the SQLite connection closes.
+        self._execution_from_row(key, completed_snapshot)
+        self._verify_operation_integrity(key, completed_snapshot)
+
+        # Revalidate ownership and the full operation snapshot after verification.
+        revalidation_time = SQLiteReplayClaimStore._now_timestamp(now)
+
+        return self._revalidate_completed_snapshot(
+            key,
+            owner_token,
+            generation,
+            revalidation_time,
+            completed_snapshot,
+        )
 
     def complete(
         self,
@@ -770,49 +1207,66 @@ class SQLiteReplayOperationStore(_SQLiteDatabase):
     ) -> ReplayOperationExecution:
         if not isinstance(key, ReplayOperationKey):
             raise TypeError("key must be ReplayOperationKey")
+
         _text("owner_token", owner_token)
+
         if (
             isinstance(generation, bool)
             or not isinstance(generation, int)
             or generation < 1
         ):
             raise ValueError("generation must be a positive integer")
+
         if not isinstance(result, Mapping):
             raise TypeError("result must be a mapping")
+
         result_json = _canonical_json(result)
         result_integrity = _operation_result_integrity(result_json)
         current_time = SQLiteReplayClaimStore._now_timestamp(now)
+
+        snapshot: tuple[Any, ...] | None = None
+        already_completed = False
+        execution: ReplayOperationExecution
+
+        # Phase 1: Read and validate a stable snapshot.
+        # This is a deferred read transaction, not a write transaction.
         with self._connection() as connection:
-            self._begin(connection)
+            connection.execute("BEGIN")
+
             try:
                 self._validate_parent_owner(
-                    connection, key, owner_token, generation, current_time
+                    connection,
+                    key,
+                    owner_token,
+                    generation,
+                    current_time,
                 )
+
                 (
                     parent_stage_state,
                     parent_stage_generation,
                     parent_stage_owner,
                 ) = self._validate_parent_stage(connection, key)
+
                 self._validate_parent_operation(connection, key)
+
                 row = self._select_operation(connection, key)
+
                 if row is None:
                     raise ReplayClaimOwnershipError(
-                        f"replay operation claim is missing: {key.idempotency_key}"
+                        "replay operation claim is missing: "
+                        f"{key.idempotency_key}"
                     )
+
                 execution = self._execution_from_row(key, row)
+
                 if parent_stage_state == ReplayOperationStatus.COMPLETED.value:
                     if execution.status is not ReplayOperationStatus.COMPLETED:
                         raise ReplayOperationParentError(
                             "completed parent replay stage contains an unfinished operation"
                         )
-                    if row[14] != result_json or row[15] != result_integrity:
-                        raise ReplayOperationConflictError(
-                            f"completed replay operation result conflicts: "
-                            f"{key.idempotency_key}"
-                        )
-                    self._commit(connection)
-                    return execution
-                if (
+
+                elif (
                     parent_stage_state != ReplayOperationStatus.CLAIMED.value
                     or parent_stage_generation != generation
                     or parent_stage_owner != owner_token
@@ -820,53 +1274,193 @@ class SQLiteReplayOperationStore(_SQLiteDatabase):
                     raise ReplayClaimOwnershipError(
                         "operation completion requires the active parent stage owner and generation"
                     )
+
                 if execution.status is ReplayOperationStatus.COMPLETED:
-                    if row[14] != result_json or row[15] != result_integrity:
-                        raise ReplayOperationConflictError(
-                            f"completed replay operation result conflicts: "
+                    snapshot = row
+                    already_completed = True
+
+                else:
+                    if (
+                        execution.generation != generation
+                        or execution.owner_token != owner_token
+                    ):
+                        raise ReplayClaimOwnershipError(
+                            "replay operation ownership was lost: "
                             f"{key.idempotency_key}"
                         )
-                    self._commit(connection)
-                    return execution
-                if (
-                    execution.generation != generation
-                    or execution.owner_token != owner_token
-                ):
-                    raise ReplayClaimOwnershipError(
-                        f"replay operation ownership was lost: {key.idempotency_key}"
-                    )
-                cursor = connection.execute(
-                    "UPDATE sh3_replay_operations "
-                    "SET state = 'completed', owner_token = NULL, result_json = ?, "
-                    "result_integrity = ?, updated_at = ? "
-                    "WHERE tenant_scope = ? AND idempotency_key = ? "
-                    "AND state = 'claimed' AND generation = ? AND owner_token = ?",
-                    (
-                        result_json,
-                        result_integrity,
-                        current_time,
-                        key.tenant_scope,
-                        key.idempotency_key,
-                        generation,
-                        owner_token,
-                    ),
-                )
-                if cursor.rowcount != 1:
-                    raise ReplayClaimOwnershipError(
-                        f"replay operation completion was fenced: {key.idempotency_key}"
-                    )
-                self._commit(connection)
-                return ReplayOperationExecution(
-                    key=key,
-                    status=ReplayOperationStatus.COMPLETED,
-                    generation=generation,
-                    attempts=execution.attempts,
-                    owner_token=None,
-                    result=result,
-                )
+
+                    snapshot = row
+
+                connection.execute("COMMIT")
+
             except Exception:
                 self._rollback(connection)
                 raise
+
+        if snapshot is None:
+            raise PersistentEvidenceIntegrityError(
+                "replay operation snapshot was not captured"
+            )
+
+        # Phase 2: An idempotent retry verifies the stored HMAC outside SQLite.
+        if already_completed:
+            self._verify_operation_integrity(key, snapshot)
+
+            if (
+                snapshot[14] != result_json
+                or snapshot[15] != result_integrity
+            ):
+                raise ReplayOperationConflictError(
+                    "completed replay operation result conflicts: "
+                    f"{key.idempotency_key}"
+                )
+
+            revalidation_time = SQLiteReplayClaimStore._now_timestamp(now)
+
+            return self._revalidate_completed_snapshot(
+                key,
+                owner_token,
+                generation,
+                revalidation_time,
+                snapshot,
+            )
+
+        # Phase 3: Authenticate outside every SQLite transaction.
+        # The exact timestamp signed here is the timestamp persisted below.
+        metadata_json = self._authenticate_result(
+            key,
+            generation=execution.generation,
+            attempts=execution.attempts,
+            result_json=result_json,
+            result_integrity=result_integrity,
+            updated_at=current_time,
+        )
+        validation_time = SQLiteReplayClaimStore._now_timestamp(now)
+
+        # Phase 4: Revalidate and atomically publish the completed result.
+        raced_snapshot: tuple[Any, ...] | None = None
+
+        with self._connection() as connection:
+            self._begin(connection)
+
+            try:
+                self._validate_parent_owner(
+                    connection,
+                    key,
+                    owner_token,
+                    generation,
+                    validation_time,
+                )
+
+                (
+                    parent_stage_state,
+                    parent_stage_generation,
+                    parent_stage_owner,
+                ) = self._validate_parent_stage(connection, key)
+
+                self._validate_parent_operation(connection, key)
+
+                current = self._select_operation(connection, key)
+
+                if current != snapshot:
+                    if (
+                        current is not None
+                        and current[10] == ReplayOperationStatus.COMPLETED.value
+                    ):
+                        if (
+                            current[14] != result_json
+                            or current[15] != result_integrity
+                        ):
+                            raise ReplayOperationConflictError(
+                                "completed replay operation result conflicts: "
+                                f"{key.idempotency_key}"
+                            )
+
+                        # Another worker completed the same result first.
+                        # Verify its metadata after closing this transaction.
+                        raced_snapshot = current
+                        self._commit(connection)
+
+                    else:
+                        raise ReplayClaimOwnershipError(
+                            "replay operation changed before completion: "
+                            f"{key.idempotency_key}"
+                        )
+
+                else:
+                    if (
+                        parent_stage_state != ReplayOperationStatus.CLAIMED.value
+                        or parent_stage_generation != generation
+                        or parent_stage_owner != owner_token
+                    ):
+                        raise ReplayClaimOwnershipError(
+                            "operation completion requires the active parent stage owner and generation"
+                        )
+
+                    cursor = connection.execute(
+                        "UPDATE sh3_replay_operations "
+                        "SET state = 'completed', "
+                        "owner_token = NULL, "
+                        "result_json = ?, "
+                        "result_integrity = ?, "
+                        "updated_at = ?, "
+                        "result_integrity_metadata = ? "
+                        "WHERE tenant_scope = ? "
+                        "AND idempotency_key = ? "
+                        "AND state = 'claimed' "
+                        "AND generation = ? "
+                        "AND attempts = ? "
+                        "AND owner_token = ? "
+                        "AND updated_at = ?",
+                        (
+                            result_json,
+                            result_integrity,
+                            current_time,
+                            metadata_json,
+                            key.tenant_scope,
+                            key.idempotency_key,
+                            generation,
+                            execution.attempts,
+                            owner_token,
+                            snapshot[16],
+                        ),
+                    )
+
+                    if cursor.rowcount != 1:
+                        raise ReplayClaimOwnershipError(
+                            "replay operation completion was fenced: "
+                            f"{key.idempotency_key}"
+                        )
+
+                    self._commit(connection)
+
+            except Exception:
+                self._rollback(connection)
+                raise
+
+        # Phase 5: Concurrent duplicate completion.
+        # Never verify the other worker's metadata while holding SQLite locks.
+        if raced_snapshot is not None:
+            self._verify_operation_integrity(key, raced_snapshot)
+
+            revalidation_time = SQLiteReplayClaimStore._now_timestamp(now)
+
+            return self._revalidate_completed_snapshot(
+                key,
+                owner_token,
+                generation,
+                revalidation_time,
+                raced_snapshot,
+            )
+
+        return ReplayOperationExecution(
+            key=key,
+            status=ReplayOperationStatus.COMPLETED,
+            generation=generation,
+            attempts=execution.attempts,
+            owner_token=None,
+            result=result,
+        )
 
     def get_or_create_action_plan(
         self,
